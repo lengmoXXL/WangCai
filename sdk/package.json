@@ -1,7 +1,7 @@
 {
   "name": "@lengmoxxl/sdk",
   "version": "0.1.55",
-  "description": "Client SDK for WangCai: connect to a local or remote machine and drive its pty, files and git",
+  "description": "Client SDK for WangCai: connect to a local or remote machine and drive its pty, files and subprocesses",
   "license": "MIT",
   "repository": {
     "type": "git",
