@@ -1,10 +1,12 @@
 use crate::lock;
 use crate::protocol::Summary;
+use crate::resume::{self, Pane, Record, Store};
 use anyhow::{Context, Result, bail};
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 use std::{
     collections::HashMap,
     io::{Read, Write},
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 use tokio::sync::{broadcast, mpsc};
@@ -37,8 +39,8 @@ pub struct Terminal {
     // The terminal's input belongs to its writer thread rather than to this struct.
     input: mpsc::Sender<Vec<u8>>,
     parser: vt100::Parser,
-    // An escape sequence a read boundary cut in two.
-    pending: Vec<u8>,
+    resume: Option<Pane>,
+    shutting_down: bool,
     seq: u64,
     exit_code: Option<u32>,
     output: broadcast::Sender<Output>,
@@ -84,33 +86,7 @@ impl Terminal {
         if self.exit_code.is_some() {
             bail!("Shell has exited");
         }
-        #[cfg(target_os = "linux")]
-        {
-            Ok(std::fs::read_link(format!("/proc/{}/cwd", self.pid))?)
-        }
-        #[cfg(target_os = "macos")]
-        {
-            let mut info = std::mem::MaybeUninit::<libc::proc_vnodepathinfo>::zeroed();
-            let size = std::mem::size_of::<libc::proc_vnodepathinfo>() as i32;
-            let result = unsafe {
-                libc::proc_pidinfo(
-                    self.pid as i32,
-                    libc::PROC_PIDVNODEPATHINFO,
-                    0,
-                    info.as_mut_ptr().cast(),
-                    size,
-                )
-            };
-            if result != size {
-                return Err(std::io::Error::last_os_error().into());
-            }
-            let info = unsafe { info.assume_init() };
-            let path = unsafe { std::ffi::CStr::from_ptr(info.pvi_cdir.vip_path.as_ptr().cast()) };
-            use std::os::unix::ffi::OsStrExt;
-            Ok(std::path::PathBuf::from(std::ffi::OsStr::from_bytes(
-                path.to_bytes(),
-            )))
-        }
+        process_cwd(self.pid)
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -154,7 +130,27 @@ impl Terminal {
         }
     }
 
-    pub fn terminate(&mut self) {
+    pub fn close(&mut self) -> Option<Pane> {
+        let pane = self.resume.take();
+        self.terminate();
+        pane
+    }
+
+    pub fn shutdown(&mut self) {
+        self.reap_resume();
+        self.shutting_down = true;
+        self.terminate();
+    }
+
+    pub fn reap_resume(&mut self) {
+        if !self.shutting_down
+            && let Some(resume) = self.resume.as_mut()
+        {
+            resume.reap();
+        }
+    }
+
+    fn terminate(&mut self) {
         if self.exit_code.is_none() {
             // Background jobs may have their own process groups. Collect descendants
             // before killing the shell, while their parent links still exist.
@@ -219,12 +215,151 @@ impl Terminal {
     }
 }
 
+pub fn process_cwd(pid: u32) -> Result<std::path::PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        Ok(std::fs::read_link(format!("/proc/{pid}/cwd"))?)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut info = std::mem::MaybeUninit::<libc::proc_vnodepathinfo>::zeroed();
+        let size = std::mem::size_of::<libc::proc_vnodepathinfo>() as i32;
+        let result = unsafe {
+            libc::proc_pidinfo(
+                pid as i32,
+                libc::PROC_PIDVNODEPATHINFO,
+                0,
+                info.as_mut_ptr().cast(),
+                size,
+            )
+        };
+        if result != size {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let info = unsafe { info.assume_init() };
+        let path = unsafe { std::ffi::CStr::from_ptr(info.pvi_cdir.vip_path.as_ptr().cast()) };
+        use std::os::unix::ffi::OsStrExt;
+        Ok(std::path::PathBuf::from(std::ffi::OsStr::from_bytes(
+            path.to_bytes(),
+        )))
+    }
+}
+
 pub fn create(
     rows: u16,
     cols: u16,
     cwd: Option<&str>,
     env: &HashMap<String, String>,
     label: Option<&str>,
+    changed: broadcast::Sender<()>,
+    store: Option<&Store>,
+) -> Result<Arc<Mutex<Terminal>>> {
+    let mut command = CommandBuilder::new_default_prog();
+    terminal_environment(&mut command);
+    for (name, value) in env {
+        command.env(name, value);
+    }
+    let id = uuid::Uuid::new_v4().to_string();
+    let resume = store.map(|store| store.pane(&id, env));
+    launch(
+        Launch {
+            id,
+            size: (rows, cols),
+            cwd: terminal_directory(cwd.map(Path::new))?,
+            label: label.map(str::to_owned),
+        },
+        command,
+        resume,
+        None,
+        changed,
+    )
+}
+
+pub fn restore(
+    id: String,
+    record: Record,
+    changed: broadcast::Sender<()>,
+    store: &Store,
+) -> Result<Arc<Mutex<Terminal>>> {
+    let mut command = CommandBuilder::new_default_prog();
+    terminal_environment(&mut command);
+    for (name, value) in &record.env {
+        command.env(name, value);
+    }
+    let shell = command.get_shell();
+    let cwd = terminal_directory(record.directory())?;
+    let mut argv = Vec::new();
+    let run = match shell.rsplit('/').next() {
+        // Zsh startup options can enable builtin resolution and override argv[0].
+        Some("zsh") => Some(
+            r#"\builtin cd -q -P -- "$1" || \builtin exit 126
+               \builtin shift
+               \builtin unsetopt POSIX_BUILTINS &&
+               \builtin exec -a "$1" \command "$@""#,
+        ),
+        Some("bash" | "sh" | "dash") => Some(
+            r#"\command cd -P -- "$1" || \command exit 126
+               \command shift
+               \command exec "$@""#,
+        ),
+        _ => None,
+    };
+    if let Some(run) = run {
+        // Login startup can change both PATH and cwd. The cwd and argv travel as positional arguments.
+        argv.extend([shell.as_str(), "-ilc", run, "wangcai"].map(Into::into));
+        argv.push(cwd.as_os_str().to_owned());
+    }
+    argv.extend(record.argv.iter().map(Into::into));
+    *command.get_argv_mut() = argv;
+    let pane = store.pane(&id, &record.env);
+    launch(
+        Launch {
+            id,
+            size: (record.rows, record.cols),
+            cwd,
+            label: record.label.clone(),
+        },
+        command,
+        Some(pane),
+        Some(record),
+        changed,
+    )
+}
+
+fn terminal_environment(command: &mut CommandBuilder) {
+    command.env("TERM", "xterm-256color");
+    command.env("COLORTERM", "truecolor");
+    command.env("TERM_PROGRAM", "Wangcai");
+}
+
+fn terminal_directory(cwd: Option<&Path>) -> Result<PathBuf> {
+    let Some(cwd) = cwd else {
+        // The profile sets storage, and new terminals still begin in the real home.
+        return Ok(std::env::var_os("HOME").context("HOME is not set")?.into());
+    };
+    if !cwd.is_dir() {
+        bail!("Not a directory: {}", cwd.display());
+    }
+    Ok(cwd.to_path_buf())
+}
+
+struct Launch {
+    id: String,
+    size: (u16, u16),
+    cwd: PathBuf,
+    label: Option<String>,
+}
+
+fn launch(
+    Launch {
+        id,
+        size: (rows, cols),
+        cwd,
+        label,
+    }: Launch,
+    mut command: CommandBuilder,
+    mut resume: Option<Pane>,
+    previous: Option<Record>,
     changed: broadcast::Sender<()>,
 ) -> Result<Arc<Mutex<Terminal>>> {
     let pty = native_pty_system().openpty(PtySize {
@@ -233,31 +368,23 @@ pub fn create(
         pixel_width: 0,
         pixel_height: 0,
     })?;
-    let mut command = CommandBuilder::new_default_prog();
     let shell = command.get_shell();
-    command.cwd(match cwd {
-        Some(cwd) => {
-            let path = std::path::PathBuf::from(cwd);
-            if !path.is_dir() {
-                bail!("Not a directory: {}", path.display());
-            }
-            path
-        }
-        // A session opens in the real home: the profile decides where the agent keeps its own files, not where a terminal starts.
-        None => std::env::var("HOME").context("HOME is not set")?.into(),
-    });
-    command.env("TERM", "xterm-256color");
-    command.env("COLORTERM", "truecolor");
-    command.env("TERM_PROGRAM", "Wangcai");
-    for (name, value) in env {
-        command.env(name, value);
+    command.cwd(cwd);
+    command.env_remove(resume::TOKEN_ENV);
+    if let Some(resume) = &resume {
+        command.env(resume::TOKEN_ENV, &resume.token);
     }
     let mut child = pty.slave.spawn_command(command)?;
     drop(pty.slave);
     let pid = child.process_id().context("Shell has no PID")?;
     let mut reader = pty.master.try_clone_reader()?;
     let writer = pty.master.take_writer()?;
-    let id = uuid::Uuid::new_v4().to_string();
+    let restoring = previous.is_some();
+    if let Some(record) = previous
+        && let Some(pane) = resume.as_mut()
+    {
+        pane.transfer(record, pid);
+    }
     // A viewer this far behind is handed a fresh snapshot instead of the frames it missed, so the queue is
     // long enough that an ordinary burst of output does not cost one.
     let (output, _) = broadcast::channel(1024);
@@ -265,12 +392,13 @@ pub fn create(
     let terminal = Arc::new(Mutex::new(Terminal {
         id,
         title: format!("{} · {}", shell.rsplit('/').next().unwrap(), pid),
-        label: label.map(str::to_owned),
+        label,
         pid,
         master: pty.master,
         input,
         parser: vt100::Parser::new(rows, cols, 10_000),
-        pending: Vec::new(),
+        resume,
+        shutting_down: false,
         seq: 0,
         exit_code: None,
         output,
@@ -279,12 +407,25 @@ pub fn create(
     let read_terminal = terminal.clone();
     let reader_thread = std::thread::spawn(move || {
         let mut bytes = [0; 8192];
+        let mut pending = Pending::default();
         loop {
             match reader.read(&mut bytes) {
                 Ok(0) => break,
                 Ok(n) => {
                     let mut terminal = lock(&read_terminal);
-                    let (drawn, queries) = split_queries(&bytes[..n], &mut terminal.pending);
+                    let Terminal {
+                        resume,
+                        parser,
+                        pid,
+                        label,
+                        shutting_down,
+                        ..
+                    } = &mut *terminal;
+                    let (drawn, queries) = split_output(&bytes[..n], &mut pending, |report| {
+                        if !*shutting_down && let Some(resume) = resume {
+                            resume.report(report, *pid, parser.screen().size(), label.as_deref());
+                        }
+                    });
                     terminal.parser.process(&drawn);
                     terminal.seq += 1;
                     let _ = terminal.output.send(Output {
@@ -305,6 +446,16 @@ pub fn create(
         let _ = reader_thread.join();
         let mut terminal = lock(&exited);
         terminal.exit_code = Some(code);
+        if restoring && matches!(code, 126 | 127) {
+            // Failed shell launches skip the owner-exit grace period.
+            if let Some(pane) = &mut terminal.resume
+                && let Err(error) = pane.clear()
+            {
+                eprintln!("Program resume record: {error}");
+            }
+        } else {
+            terminal.reap_resume();
+        }
         let _ = changed.send(());
     });
     Ok(terminal)
@@ -319,16 +470,27 @@ fn write_input(mut writer: Box<dyn Write + Send>, mut queue: mpsc::Receiver<Vec<
     }
 }
 
-/// Splits what the pane wrote in two, because a query every viewer receives is answered by every
-/// viewer, into this pty.
-fn split_queries(chunk: &[u8], pending: &mut Vec<u8>) -> (Vec<u8>, Vec<u8>) {
-    let mut bytes = std::mem::take(pending);
+#[derive(Default)]
+struct Pending {
+    bytes: Vec<u8>,
+    discarding_resume: bool,
+}
+
+const STRING_TERMINATOR: &[u8] = b"\x1b\\";
+
+/// Draw output in every viewer, route queries to one viewer and keep resume reports in the node.
+fn split_output(
+    chunk: &[u8],
+    pending: &mut Pending,
+    mut report: impl FnMut(&[u8]),
+) -> (Vec<u8>, Vec<u8>) {
+    let mut bytes = std::mem::take(&mut pending.bytes);
     bytes.extend_from_slice(chunk);
     let mut drawn = Vec::with_capacity(bytes.len());
     let mut queries = Vec::new();
     let mut index = 0;
     while index < bytes.len() {
-        if bytes[index] != 0x1b {
+        if !pending.discarding_resume && bytes[index] != 0x1b {
             let end = bytes[index..]
                 .iter()
                 .position(|byte| *byte == 0x1b)
@@ -339,10 +501,10 @@ fn split_queries(chunk: &[u8], pending: &mut Vec<u8>) -> (Vec<u8>, Vec<u8>) {
         }
         let rest = &bytes[index..];
         // Waiting for the rest of it beats drawing or answering half a sequence.
-        if rest.len() == 1 {
+        if !pending.discarding_resume && rest.len() == 1 {
             break;
         }
-        if rest[1] == b'[' {
+        if !pending.discarding_resume && rest[1] == b'[' {
             // CSI parameter bytes, then intermediate bytes, then the final byte.
             let mut end = 2;
             while end < rest.len() && (0x30..=0x3f).contains(&rest[end]) {
@@ -354,6 +516,10 @@ fn split_queries(chunk: &[u8], pending: &mut Vec<u8>) -> (Vec<u8>, Vec<u8>) {
             if end == rest.len() {
                 break;
             }
+            if rest[end] == 0x1b {
+                index += end;
+                continue;
+            }
             let sequence = &rest[..=end];
             if is_device_query(&rest[2..end], rest[end]) {
                 queries.extend_from_slice(sequence);
@@ -363,21 +529,64 @@ fn split_queries(chunk: &[u8], pending: &mut Vec<u8>) -> (Vec<u8>, Vec<u8>) {
             index += end + 1;
             continue;
         }
-        if rest[1] == b']' {
+        if pending.discarding_resume || rest[1] == b']' {
+            let is_resume = pending.discarding_resume || rest.starts_with(resume::PREFIX);
             // An OSC runs to its BEL or ST terminator.
-            let mut end = 2;
-            while end < rest.len() && rest[end] != 0x07 && !rest[end..].starts_with(b"\x1b\\") {
+            let mut end = if pending.discarding_resume { 0 } else { 2 };
+            while end < rest.len() {
+                if rest[end] == 0x07 || rest[end..].starts_with(STRING_TERMINATOR) {
+                    break;
+                }
+                if matches!(rest[end], 0x18 | 0x1a) || (rest[end] == 0x1b && end + 1 < rest.len()) {
+                    break;
+                }
                 end += 1;
             }
             if end == rest.len() {
+                if is_resume && (pending.discarding_resume || rest.len() >= resume::MAX_SEQUENCE) {
+                    pending.discarding_resume = true;
+                    if rest.last() == Some(&0x1b) {
+                        pending.bytes.push(0x1b);
+                    }
+                    return (drawn, queries);
+                }
                 break;
             }
-            let length = if rest[end] == 0x07 { end + 1 } else { end + 2 };
+            // The intercepted ESC could be what ends a sequence already seen by the viewer.
+            if is_resume {
+                drawn.extend_from_slice(STRING_TERMINATOR);
+            }
+            let length = match rest[end] {
+                0x07 => end + 1,
+                0x1b if rest[end..].starts_with(STRING_TERMINATOR) => end + 2,
+                0x1b if !is_resume => end,
+                byte => {
+                    if !is_resume {
+                        drawn.extend_from_slice(&rest[..=end]);
+                    }
+                    pending.discarding_resume = false;
+                    index += end + usize::from(byte != 0x1b);
+                    continue;
+                }
+            };
             let sequence = &rest[..length];
-            if is_color_query(&rest[2..end]) {
-                queries.extend_from_slice(sequence);
+            if pending.discarding_resume {
+                pending.discarding_resume = false;
+            } else if is_resume {
+                if length <= resume::MAX_SEQUENCE {
+                    report(&rest[resume::PREFIX.len()..end]);
+                }
             } else {
-                drawn.extend_from_slice(sequence);
+                let output = if is_color_query(&rest[2..end]) {
+                    &mut queries
+                } else {
+                    &mut drawn
+                };
+                output.extend_from_slice(sequence);
+                // A new ESC ends a normal OSC even when the next sequence stays in the node.
+                if length == end {
+                    output.extend_from_slice(STRING_TERMINATOR);
+                }
             }
             index += length;
             continue;
@@ -385,7 +594,7 @@ fn split_queries(chunk: &[u8], pending: &mut Vec<u8>) -> (Vec<u8>, Vec<u8>) {
         drawn.push(0x1b);
         index += 1;
     }
-    pending.extend_from_slice(&bytes[index..]);
+    pending.bytes.extend_from_slice(&bytes[index..]);
     (drawn, queries)
 }
 
@@ -410,13 +619,13 @@ fn is_color_query(parameters: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::split_queries;
+    use super::{Pending, split_output};
     use crate::lock;
     use std::time::{Duration, Instant};
     use tokio::sync::broadcast;
 
     fn split(chunk: &[u8]) -> (Vec<u8>, Vec<u8>) {
-        split_queries(chunk, &mut Vec::new())
+        split_output(chunk, &mut Pending::default(), |_| {})
     }
 
     #[test]
@@ -428,15 +637,15 @@ mod tests {
 
     #[test]
     fn a_query_split_across_reads_waits_for_the_rest_of_itself() {
-        let mut pending = Vec::new();
-        let (drawn, queries) = split_queries(b"abc\x1b[", &mut pending);
+        let mut pending = Pending::default();
+        let (drawn, queries) = split_output(b"abc\x1b[", &mut pending, |_| {});
         assert_eq!(drawn.as_slice(), b"abc");
         assert_eq!(queries.len(), 0);
-        assert_eq!(pending.as_slice(), b"\x1b[");
-        let (drawn, queries) = split_queries(b"c", &mut pending);
+        assert_eq!(pending.bytes.as_slice(), b"\x1b[");
+        let (drawn, queries) = split_output(b"c", &mut pending, |_| {});
         assert_eq!(drawn.len(), 0);
         assert_eq!(queries.as_slice(), b"\x1b[c");
-        assert_eq!(pending.len(), 0);
+        assert_eq!(pending.bytes.len(), 0);
     }
 
     #[test]
@@ -459,21 +668,116 @@ mod tests {
 
     #[test]
     fn a_color_query_split_across_reads_waits_for_its_terminator() {
-        let mut pending = Vec::new();
-        let (drawn, queries) = split_queries(b"abc\x1b]11;?", &mut pending);
+        let mut pending = Pending::default();
+        let (drawn, queries) = split_output(b"abc\x1b]11;?", &mut pending, |_| {});
         assert_eq!(drawn.as_slice(), b"abc");
         assert_eq!(queries.len(), 0);
-        assert_eq!(pending.as_slice(), b"\x1b]11;?");
-        let (drawn, queries) = split_queries(b"\x07", &mut pending);
+        assert_eq!(pending.bytes.as_slice(), b"\x1b]11;?");
+        let (drawn, queries) = split_output(b"\x07", &mut pending, |_| {});
         assert_eq!(drawn.len(), 0);
         assert_eq!(queries.as_slice(), b"\x1b]11;?\x07");
-        assert_eq!(pending.len(), 0);
+        assert_eq!(pending.bytes.len(), 0);
+    }
+
+    #[test]
+    fn resume_reports_stop_at_their_terminator_across_reads() {
+        let mut pending = Pending::default();
+        let mut reports = Vec::new();
+        let mut report = |body: &[u8]| reports.push(body.to_vec());
+        assert_eq!(
+            split_output(b"before\x1b]75", &mut pending, &mut report).0,
+            b"before"
+        );
+        assert!(
+            split_output(b"77;first\x1b", &mut pending, &mut report)
+                .0
+                .is_empty()
+        );
+        assert_eq!(
+            split_output(b"\\\x1b]7577;second\x07after", &mut pending, report).0,
+            b"\x1b\\\x1b\\after"
+        );
+        assert_eq!(reports, [b"first".to_vec(), b"second".to_vec()]);
+    }
+
+    #[test]
+    fn interrupted_control_sequences_leave_the_following_report_reachable() {
+        for (prefix, drawn_prefix) in [
+            (&b"\x1b]0;discard\x18"[..], &b"\x1b]0;discard\x18"[..]),
+            (&b"\x1b]0;title"[..], &b"\x1b]0;title\x1b\\"[..]),
+            (&b"\x1b[3"[..], &b""[..]),
+        ] {
+            let mut pending = Pending::default();
+            let mut count = 0;
+            let (mut drawn, queries) = split_output(prefix, &mut pending, |_| count += 1);
+            assert!(queries.is_empty());
+            let (next, queries) =
+                split_output(b"\x1b]7577;report\x07visible", &mut pending, |body| {
+                    assert_eq!(body, b"report");
+                    count += 1;
+                });
+            drawn.extend(next);
+            let mut expected = drawn_prefix.to_vec();
+            expected.extend_from_slice(super::STRING_TERMINATOR);
+            expected.extend_from_slice(b"visible");
+            assert_eq!(drawn, expected);
+            assert!(queries.is_empty());
+            assert_eq!(count, 1);
+        }
+    }
+
+    #[test]
+    fn a_filtered_report_resets_the_viewers_escape_state() {
+        for prefix in [
+            &b"\x1b[3\x07"[..],
+            &b"\x1bP+qabc"[..],
+            &b"\x1bXabc"[..],
+            &b"\x1b( "[..],
+        ] {
+            let mut pending = Pending::default();
+            let mut viewer = vt100::Parser::new(2, 12, 0);
+            viewer.process(&split_output(prefix, &mut pending, |_| {}).0);
+            viewer.process(&split_output(b"\x1b]7577;report\x07mvisible", &mut pending, |_| {}).0);
+            assert_eq!(viewer.screen().contents(), "mvisible");
+        }
+    }
+
+    #[test]
+    fn an_oversized_resume_report_stays_bounded_and_does_not_eat_later_output() {
+        let mut pending = Pending::default();
+        let mut oversized = super::resume::PREFIX.to_vec();
+        oversized.resize(super::resume::MAX_SEQUENCE * 2, b'x');
+        let mut report = |_: &[u8]| panic!("oversized resume report dispatched");
+        assert!(
+            split_output(&oversized, &mut pending, &mut report)
+                .0
+                .is_empty()
+        );
+        assert!(pending.bytes.is_empty());
+        assert!(
+            split_output(b"trailing\x1b", &mut pending, &mut report)
+                .0
+                .is_empty()
+        );
+        assert_eq!(pending.bytes, b"\x1b");
+        assert_eq!(
+            split_output(b"\\visible", &mut pending, report).0,
+            b"\x1b\\visible"
+        );
     }
 
     fn run(command: &str) -> (Vec<u8>, Vec<u8>) {
         let (changed, _) = broadcast::channel(8);
-        let terminal =
-            super::create(6, 40, Some("/tmp"), &Default::default(), None, changed).expect("a pane");
+        let terminal = super::create(
+            6,
+            40,
+            Some("/tmp"),
+            &Default::default(),
+            None,
+            changed,
+            None,
+        )
+        .expect("a pane");
         let mut output = lock(&terminal).subscribe();
         lock(&terminal)
             .input

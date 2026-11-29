@@ -2,6 +2,7 @@ mod client;
 mod files;
 mod process;
 mod protocol;
+mod resume;
 mod server;
 mod subprocess;
 mod terminal;
@@ -245,6 +246,8 @@ fn server_command(command: ServerCommand) -> Result<()> {
         ServerCommand::Start {
             foreground: true, ..
         } => {
+            // The node is still single-threaded and gives its panes their own tokens.
+            unsafe { std::env::remove_var(resume::TOKEN_ENV) };
             let dir = data_dir()?;
             fs::create_dir_all(&dir)?;
             let lock = fs::OpenOptions::new()
@@ -269,7 +272,7 @@ fn server_command(command: ServerCommand) -> Result<()> {
                 file.write_all(serde_json::to_string(&info)?.as_bytes())?;
                 file.sync_all()?;
                 fs::rename(tmp, dir.join("server.json"))?;
-                let result = server::run(listener, info).await;
+                let result = server::run(listener, info, resume::Store::open(&dir)).await;
                 let _ = fs::remove_file(dir.join("server.json"));
                 result
             })?;

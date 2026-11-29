@@ -1,10 +1,11 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { mkdtempSync, readFileSync, writeFileSync, mkdirSync, rmSync, existsSync, statSync, utimesSync } = require('node:fs');
+const { chmodSync, mkdtempSync, readdirSync, readFileSync, writeFileSync, mkdirSync, renameSync, rmSync, existsSync, realpathSync, statSync, symlinkSync, utimesSync } = require('node:fs');
 const { setTimeout: delay } = require('node:timers/promises');
 const { tmpdir } = require('node:os');
-const { join, resolve } = require('node:path');
+const { basename, join, resolve } = require('node:path');
 const { execFile, execFileSync } = require('node:child_process');
+const { randomUUID } = require('node:crypto');
 const { once } = require('node:events');
 const { promisify } = require('node:util');
 const WebSocket = require('ws');
@@ -73,6 +74,224 @@ class Client {
     for (const term of this.terminals.values()) term.dispose();
   }
 }
+
+test('OSC 7577 resumes a recorded program in its original terminal after a node restart', { timeout: 45000, skip: process.getuid() === 0 }, async () => {
+  const home = mkdtempSync(join(tmpdir(), 'wangcai-resume-test-'));
+  const zsh = process.platform === 'darwin';
+  const env = { ...testEnv(home), SHELL: zsh ? '/bin/zsh' : '/bin/bash', ZDOTDIR: home, OSC7577_TOKEN: 'from-outer-pane' };
+  const cli = (...args) => execFileSync(binary, ['server', ...args], { env, encoding: 'utf8', timeout: 10000, stdio: ['ignore', 'pipe', 'pipe'] });
+  const script = join(home, 'report.cjs');
+  const cwd = join(home, 'project space');
+  const link = join(home, 'project link');
+  const reportedCwd = link + '/..';
+  const removed = join(home, 'removed directory');
+  const stores = join(home, '.local/share/wangcai/program-resume');
+  const profile = join(home, 'pane profile');
+  const program = 'eval';
+  const setting = 'from the terminal options';
+  const wanted = ['two words', '', '中文', '$(printf literal)'];
+  const label = 'Workbench' + '.'.repeat(17 * 1024);
+  const clients = [];
+  mkdirSync(join(cwd, 'child'), { recursive: true });
+  symlinkSync(join(cwd, 'child'), link);
+  mkdirSync(removed);
+  const bin = join(profile, 'resume-bin');
+  mkdirSync(bin, { recursive: true });
+  symlinkSync(process.execPath, join(bin, program));
+  writeFileSync(join(profile, zsh ? '.zprofile' : '.bash_profile'), `
+export PATH="${zsh ? '$ZDOTDIR' : '$HOME'}/resume-bin:$PATH"
+cd "$HOME"
+exec() { printf 'shell function should stay unused\\n'; }
+${zsh ? 'setopt POSIX_BUILTINS; export ARGV0=from-profile' : ''}
+if [ "$0" = wangcai ]; then sleep 0.3; fi
+`);
+  writeFileSync(script, `
+const { createHash } = require('node:crypto');
+const [mode, directory, ...args] = process.argv.slice(2);
+if (mode === 'resume') {
+  console.log('RESUMED ' + JSON.stringify([process.argv0, process.env.WANGCAI_RESUME_FIXTURE, ...args]));
+  process.stdin.resume();
+} else {
+  const token = process.env.OSC7577_TOKEN;
+  if (!/^[A-Za-z0-9_-]{22,64}$/.test(token ?? '')) throw new Error('missing pane token');
+  const encode = (value) => Buffer.from(value).toString('base64');
+  const executable = mode === 'unavailable' ? __filename + '.missing' : '${program}';
+  const argv = [executable, __filename, 'resume', directory, ...args].map(encode);
+  if (mode === 'bad-padding') argv[argv.length - 1] = 'eA=';
+  const age = mode === 'stale' ? 120 : mode === 'older' ? 30 : 0;
+  const body = 'pid=' + process.ppid + ':time=' + (Math.floor(Date.now() / 1000) - age)
+    + (mode === 'clear' ? ':clear=1' : ':argv=' + argv.join(','))
+    + (mode === 'clear' || mode === 'observe' ? '' : ':cwd=' + encode(directory))
+    + (mode === 'reject' ? ':need=unknown' : '');
+  const mac = createHash('sha256').update(body + ':' + (mode === 'forged' ? 'wrong-token' : token)).digest('hex');
+  process.stdout.write('\\x1b]7577;' + body + ':mac=' + mac + '\\x1b\\\\');
+  console.log('PROGRAM_REPORTED');
+}
+`);
+  const connect = async () => {
+    const client = await new Client(JSON.parse(cli('start', '--json')).port).connect();
+    clients.push(client);
+    return client;
+  };
+  try {
+    const client = await connect();
+    const records = join(stores, readdirSync(stores)[0]);
+    const create = (options) => client.rpc('create', {
+      ...options,
+      env: {
+        ...(zsh ? { ZDOTDIR: profile } : { HOME: profile }),
+        OSC7577_TOKEN: 'from-the-create-request',
+        WANGCAI_RESUME_FIXTURE: setting,
+      },
+    });
+    const unreported = await create();
+    chmodSync(records, 0o500);
+    try {
+      await client.rpc('close', { session_id: unreported.id });
+    } finally {
+      chmodSync(records, 0o700);
+    }
+
+    const first = await create({ rows: 29, cols: 94, label });
+    const cleared = await create();
+    const closed = await create();
+    const rejected = await create();
+    const observed = await create({ cwd: removed });
+    const explicit = await create();
+    const failed = await create();
+    const record = (session) => join(records, `${session.id}.json`);
+    for (const session of [first, cleared, closed, rejected, observed, explicit, failed]) {
+      await client.rpc('attach', { session_id: session.id });
+    }
+    const report = async (session, mode, args = wanted, directory = reportedCwd) => {
+      const offset = client.raw(session.id).length;
+      const quote = (word) => "'" + word.replaceAll("'", "'\\''") + "'";
+      const command = [process.execPath, script, mode, directory, ...args].map(quote).join(' ');
+      const input = mode === 'observe' ? `cd ${quote(directory)} && ${command}` : command;
+      await client.rpc('input', { session_id: session.id, data: input + '\r' });
+      await until(() => client.raw(session.id).slice(offset).includes('PROGRAM_REPORTED'), 'program report');
+    };
+    for (const session of [first, cleared, closed, rejected]) {
+      await report(session, 'record');
+      assert.equal(existsSync(record(session)), true);
+      assert.equal(statSync(record(session)).mode & 0o777, 0o600);
+      assert.ok(!client.raw(session.id).includes('\x1b]7577;'));
+    }
+    await report(first, 'forged', ['changed']);
+    await report(first, 'stale', ['changed']);
+    await report(first, 'older', ['changed']);
+    await report(cleared, 'clear');
+    await report(rejected, 'reject');
+    assert.equal(existsSync(record(rejected)), false);
+    await report(rejected, 'record');
+    await report(rejected, 'bad-padding');
+    const moved = records + '.moved';
+    renameSync(records, moved);
+    try {
+      mkdirSync(records, { mode: 0o700 });
+      await report(observed, 'observe', wanted, removed);
+      assert.equal(existsSync(record(observed)), false);
+      assert.equal(existsSync(join(moved, basename(record(observed)))), true);
+    } finally {
+      rmSync(records, { recursive: true, force: true });
+      renameSync(moved, records);
+    }
+    await report(explicit, 'record', wanted, removed);
+    await report(failed, 'unavailable');
+    rmSync(removed, { recursive: true });
+    chmodSync(records, 0o500);
+    try {
+      await client.rpc('close', { session_id: closed.id });
+    } finally {
+      chmodSync(records, 0o700);
+    }
+    assert.equal(statSync(record(closed)).size, 0);
+    for (const session of [cleared, rejected]) {
+      assert.equal(existsSync(record(session)), false);
+    }
+    await report(rejected, 'record');
+    await client.rpc('input', { session_id: rejected.id, data: 'exit 0\r' });
+    await until(() => !existsSync(record(rejected)), 'ordinary exit to expire its record');
+    const saved = JSON.parse(readFileSync(record(first), 'utf8'));
+    assert.equal(saved.env.OSC7577_TOKEN, undefined);
+    writeFileSync(record({ id: randomUUID() }), JSON.stringify({ ...saved, uid: process.getuid() + 1 }), { mode: 0o600 });
+    const anotherMachine = join(stores, randomUUID().replaceAll('-', ''));
+    mkdirSync(anotherMachine, { mode: 0o700 });
+    const foreign = join(anotherMachine, `${randomUUID()}.json`);
+    writeFileSync(foreign, JSON.stringify(saved), { mode: 0o600 });
+    await client.rpc('input', { session_id: observed.id, data: 'exit 0\r' });
+    await until(
+      async () => (await client.rpc('list')).find((session) => session.id === observed.id)?.exit_code === 0,
+      'the reporting shell to exit ahead of the node',
+    );
+
+    let previousPid = first.pid;
+    for (let restart = 0; restart < 2; restart += 1) {
+      cli('stop');
+      const restarted = await connect();
+      await restarted.rpc('attach', { session_id: first.id });
+      await until(
+        () => restarted.raw(first.id).includes('RESUMED ' + JSON.stringify([program, setting, ...wanted])),
+        'literal resume arguments and the terminal environment',
+      );
+      if (restart === 0) {
+        await until(
+          async () => (await restarted.rpc('list')).find((session) => session.id === failed.id)?.exit_code === 127,
+          'the missing program to fail',
+        );
+        assert.equal(existsSync(record(failed)), false);
+      }
+      const sessions = await restarted.rpc('list');
+      const expected = restart === 0 ? [first.id, observed.id, failed.id] : [first.id, observed.id];
+      assert.deepEqual(sessions.map((session) => session.id).sort(), expected.sort());
+      const running = sessions.find((session) => session.id === first.id);
+      assert.notEqual(running.pid, previousPid);
+      previousPid = running.pid;
+      assert.equal(running.title, `${basename(env.SHELL)} · ${running.pid}`);
+      assert.equal(running.rows, 29);
+      assert.equal(running.cols, 94);
+      assert.ok(running.label === label);
+      assert.equal(await restarted.rpc('cwd', { session_id: first.id }), realpathSync(cwd));
+      assert.equal(await restarted.rpc('cwd', { session_id: observed.id }), realpathSync(home));
+      assert.equal(existsSync(record(explicit)), false);
+      assert.equal(existsSync(record(closed)), false);
+      assert.equal(existsSync(foreign), true);
+    }
+    const running = clients.at(-1);
+    await running.rpc('close', { session_id: first.id });
+    await running.rpc('close', { session_id: observed.id });
+    assert.equal(existsSync(record(first)), false);
+  } finally {
+    for (const client of clients) await client.close();
+    try { cli('stop'); } catch {}
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('OSC 7577 is disabled for a macOS store with inherited access grants', {
+  timeout: 30000, skip: process.platform !== 'darwin' || process.getuid() === 0,
+}, async () => {
+  const home = mkdtempSync(join(tmpdir(), 'wangcai-resume-acl-'));
+  const env = { ...testEnv(home), OSC7577_TOKEN: 'from-outer-pane' };
+  const cli = (...args) => execFileSync(binary, ['server', ...args], { env, encoding: 'utf8', timeout: 10000, stdio: ['ignore', 'pipe', 'pipe'] });
+  const state = join(home, '.local/share/wangcai');
+  mkdirSync(state, { recursive: true });
+  execFileSync('/bin/chmod', ['+a', 'everyone allow list,search,directory_inherit', state]);
+  let client;
+  try {
+    client = await new Client(JSON.parse(cli('start', '--json')).port).connect();
+    assert.equal(statSync(join(state, 'program-resume')).mode & 0o777, 0o700);
+    const pane = await client.rpc('create');
+    await client.rpc('attach', { session_id: pane.id });
+    await client.rpc('input', { session_id: pane.id, data: "printf 'RESUME_TOKEN_%s.\\n' \"${OSC7577_TOKEN:+present}\"\r" });
+    await until(() => client.raw(pane.id).includes('RESUME_TOKEN_.'), 'resume is disabled');
+    await client.rpc('close', { session_id: pane.id });
+  } finally {
+    await client?.close();
+    try { cli('stop'); } catch {}
+    rmSync(home, { recursive: true, force: true });
+  }
+});
 
 test('persistent terminal node lifecycle', { timeout: 150000 }, async (t) => {
   const home = mkdtempSync(join(tmpdir(), 'wangcai-node-test-'));

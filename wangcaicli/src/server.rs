@@ -2,6 +2,7 @@ use crate::ServerInfo;
 use crate::lock;
 use crate::process::{Event, Process};
 use crate::protocol::{DEFAULT_COLS, DEFAULT_ROWS, MAX_COLS, MAX_ROWS, MIN_COLS, MIN_ROWS, packet};
+use crate::resume;
 use crate::terminal::{self, Terminal};
 use crate::watch::Batch;
 use anyhow::{Context, Result, bail};
@@ -46,6 +47,7 @@ struct Held {
 struct Node {
     info: ServerInfo,
     sessions: Mutex<HashMap<String, Arc<Mutex<Terminal>>>>,
+    resume: Option<resume::Store>,
     processes: Mutex<HashMap<String, Held>>,
     // The connection that answers for a terminal: the last one to show activity on it.
     primaries: Mutex<HashMap<String, Arc<AtomicU64>>>,
@@ -220,6 +222,7 @@ async fn connection(stream: TcpStream, node: Arc<Node>) -> Result<()> {
                                 &env,
                                 request["label"].as_str(),
                                 node.changed.clone(),
+                                node.resume.as_ref(),
                             )?;
                             let summary = lock(&session).summary();
                             lock(&node.sessions).insert(summary.id.clone(), session);
@@ -286,11 +289,14 @@ async fn connection(stream: TcpStream, node: Arc<Node>) -> Result<()> {
                         }
                         "close" => {
                             let session = node.session(id)?;
-                            lock(&session).terminate();
+                            let pane = lock(&session).close();
                             lock(&node.sessions).remove(id);
                             lock(&node.primaries).remove(id);
                             if let Some(task) = attachments.remove(id) { task.abort(); }
                             let _ = node.changed.send(());
+                            if let Some(pane) = pane {
+                                node.resume.as_ref().expect("resume pane has a store").discard(pane)?;
+                            }
                             Ok(json!({}))
                         }
                         "spawn" => {
@@ -376,11 +382,33 @@ async fn connection(stream: TcpStream, node: Arc<Node>) -> Result<()> {
     Ok(())
 }
 
-pub async fn run(listener: TcpListener, info: ServerInfo) -> Result<()> {
+pub async fn run(
+    listener: TcpListener,
+    info: ServerInfo,
+    resume: Option<resume::Store>,
+) -> Result<()> {
     let (changed, _) = broadcast::channel(64);
+    let mut sessions = HashMap::new();
+    if let Some(store) = &resume {
+        match store.take_records() {
+            Ok(records) => {
+                for (id, record) in records {
+                    match terminal::restore(id.clone(), record, changed.clone(), store) {
+                        Ok(terminal) => {
+                            sessions.insert(id, terminal);
+                        }
+                        // Launch errors can contain the command, cwd or environment.
+                        Err(_) => eprintln!("Could not restore terminal {id}"),
+                    }
+                }
+            }
+            Err(error) => eprintln!("Program resume storage: {error}"),
+        }
+    }
     let node = Arc::new(Node {
         info,
-        sessions: Mutex::new(HashMap::new()),
+        sessions: Mutex::new(sessions),
+        resume,
         processes: Mutex::new(HashMap::new()),
         primaries: Mutex::new(HashMap::new()),
         serial: AtomicU64::new(0),
@@ -388,6 +416,28 @@ pub async fn run(listener: TcpListener, info: ServerInfo) -> Result<()> {
         stop: Notify::new(),
     });
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    if node.resume.is_some() {
+        let node = Arc::downgrade(&node);
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(Duration::from_secs(1));
+                let Some(node) = node.upgrade() else {
+                    break;
+                };
+                node.resume
+                    .as_ref()
+                    .expect("reaper has a store")
+                    .retry_removals();
+                let sessions: Vec<_> = lock(&node.sessions).values().cloned().collect();
+                drop(node);
+                for session in sessions {
+                    if let Ok(mut terminal) = session.try_lock() {
+                        terminal.reap_resume();
+                    }
+                }
+            }
+        });
+    }
     loop {
         tokio::select! {
             _ = node.stop.notified() => break,
@@ -403,7 +453,10 @@ pub async fn run(listener: TcpListener, info: ServerInfo) -> Result<()> {
         }
     }
     for session in lock(&node.sessions).values() {
-        lock(&session).terminate();
+        lock(session).shutdown();
+    }
+    if let Some(store) = &node.resume {
+        store.retry_removals();
     }
     let processes: Vec<_> = lock(&node.processes)
         .values()
