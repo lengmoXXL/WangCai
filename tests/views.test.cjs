@@ -4,9 +4,13 @@ const { mkdtempSync, rmSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
 const { until } = require('@lengmoxxl/wangcai-testkit');
-const { workspacesTop, launchApp, mockWorkspace, newWorkspace, openWorkspaceMenu, setFullScreen, testEnv, waitForShell, writeInit } = require('./init.cjs');
+const { launchApp, mockWorkspace, newWorkspace, openWorkspaceMenu, setFullScreen, testEnv, waitForShell, writeInit } = require('./init.cjs');
 
 const { coreId, installStatusesTopic, link, pluginPageTopic } = require('@lengmoxxl/sdk/bridge');
+
+const workspaceHeadingTop = (page) => page.locator('.sidebar-left')
+  .getByRole('heading', { name: '工作区', exact: true })
+  .evaluate((heading) => Math.round(heading.getBoundingClientRect().top));
 
 test('full screen reclaims the window chrome space above the workspaces', { timeout: 180000 }, async () => {
   const home = mkdtempSync(join(tmpdir(), 'wangcai-full-screen-'));
@@ -21,12 +25,12 @@ test('full screen reclaims the window chrome space above the workspaces', { time
     await waitForShell(page);
     assert.equal(await left.evaluate((element) => getComputedStyle(element).paddingTop), '36px');
     // 36px chrome and a 3px window inset.
-    assert.equal(await workspacesTop(page), 39);
+    assert.equal(await workspaceHeadingTop(page), 39);
     // What this covers is the change the main process forwards, so this drives the event that carries it.
     await setFullScreen(desktop, page, true);
-    assert.equal(await workspacesTop(page), 3);
+    assert.equal(await workspaceHeadingTop(page), 3);
     await setFullScreen(desktop, page, false);
-    assert.equal(await workspacesTop(page), 39);
+    assert.equal(await workspaceHeadingTop(page), 39);
   } finally {
     await desktop?.close();
     rmSync(home, { recursive: true, force: true });
@@ -50,7 +54,7 @@ test('a plugin update that loads the page again keeps the workspaces in the full
     await desktop.evaluate(({ BrowserWindow }) => { BrowserWindow.getAllWindows()[0].webContents.reload(); });
     await waitForShell(page);
     await page.locator('.installs').waitFor({ state: 'hidden' });
-    assert.equal(await workspacesTop(page), 3);
+    assert.equal(await workspaceHeadingTop(page), 3);
   } finally {
     await desktop?.close();
     rmSync(home, { recursive: true, force: true });
@@ -92,11 +96,12 @@ test('a workspace is renamed in a dialog, and an empty name is left to the provi
     const page = await desktop.firstWindow();
     await waitForShell(page);
     await newWorkspace(page);
-    const settled = (expected) => until(async () => (await page.locator('[aria-label="工作区"] [role=tab] .name').allTextContents()).join() === expected.join());
+    const list = page.getByRole('tablist', { name: '工作区' });
+    const settled = (expected) => until(async () => (await list.locator('[role=tab] .name').allTextContents()).join() === expected.join());
     const dialog = page.getByRole('dialog', { name: '重命名工作区' });
     const input = dialog.getByRole('textbox');
     const openRename = async () => {
-      await page.getByRole('tablist', { name: '工作区' }).getByRole('tab').first().click({ button: 'right' });
+      await list.getByRole('tab').first().click({ button: 'right' });
       await page.getByRole('menuitem', { name: '重命名', exact: true }).click();
       await dialog.waitFor();
     };
