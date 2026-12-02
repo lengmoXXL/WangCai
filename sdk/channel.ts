@@ -15,6 +15,29 @@ export interface Bus {
   subscribe<T>(topic: string, callback: (data: T) => void | Promise<void>): () => void;
 }
 
+/** The severity a log line or a notification carries. */
+export type LogLevel = 'info' | 'warn' | 'error';
+
+/** Writes lines to a log file under the app's logs directory. */
+export interface Logger {
+  info(message: string): void;
+  warn(message: string): void;
+  error(message: string): void;
+}
+
+/** A plugin's log: its own file, and named files beside it for streams kept apart, like an LSP server's. */
+export interface Log extends Logger {
+  /** A logger writing `<plugin>.<name>.log`; the name is letters, digits, '-' and '_'. */
+  file(name: string): Logger;
+}
+
+/** Cards in the window's corner, each also written to the plugin's log. */
+export interface Notify {
+  info(message: string): void;
+  warn(message: string): void;
+  error(message: string): void;
+}
+
 /** What a main.cjs gets: the methods its own ui.js calls, and the machine it runs on. */
 export interface MainContext {
   global: Bus;
@@ -26,6 +49,8 @@ export interface MainContext {
   // Calls another plugin's method by its plugin id. The reserved `workspaceAlias` id reaches whichever
   // provider owns the workspace in front, so a caller need not know which plugin that is.
   request<T = unknown>(pluginId: string, method: string, params?: unknown): Promise<T>;
+  log: Log;
+  notify: Notify;
   // A machine is what the plugin knows of it: `host` names an SSH one, nothing means the app's own, and
   // `env` is the environment its node starts with. Which way one is reached, and the connection kept for it
   // belongs to the app.
@@ -45,6 +70,8 @@ export interface UiContext {
     // The topics this plugin's main.cjs publishes, as '<id>:<topic>'.
     subscribe<T>(topic: string, callback: (data: T) => void | Promise<void>): () => void;
   };
+  log: Log;
+  notify: Notify;
   host: {
     config: any;
     preview: { url: string; message: string };

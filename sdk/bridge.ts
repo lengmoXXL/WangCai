@@ -11,6 +11,9 @@ export const contractVersion = 3;
 // The shell's own font, which plugins do not inherit.
 export const uiFont = 'Menlo, monospace';
 
+// A notification card's life; Core drops a repeat of the same news within this window.
+export const notifyLife = 5000;
+
 // The shell draws the window out of Core's own bundle, which it serves under this scheme; the other two are
 // what Core answers for itself. The shell declares all three privileged before it is ready.
 export const coreScheme = 'wangcai-core';
