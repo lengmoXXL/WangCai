@@ -137,7 +137,6 @@ impl Terminal {
     }
 
     pub fn shutdown(&mut self) {
-        self.reap_resume();
         self.shutting_down = true;
         self.terminate();
     }
@@ -146,7 +145,7 @@ impl Terminal {
         if !self.shutting_down
             && let Some(resume) = self.resume.as_mut()
         {
-            resume.reap();
+            resume.reap(self.exit_code.is_none());
         }
     }
 
@@ -447,7 +446,7 @@ fn launch(
         let mut terminal = lock(&exited);
         terminal.exit_code = Some(code);
         if restoring && matches!(code, 126 | 127) {
-            // Failed shell launches skip the owner-exit grace period.
+            // A launch that cannot run leaves a record worth dropping rather than preserving.
             if let Some(pane) = &mut terminal.resume
                 && let Err(error) = pane.clear()
             {

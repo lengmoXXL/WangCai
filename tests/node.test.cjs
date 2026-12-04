@@ -268,6 +268,74 @@ if (mode === 'resume') {
   }
 });
 
+test('OSC 7577 keeps a record whose program is killed while its terminal lives, so a restart resumes it', { timeout: 45000, skip: process.getuid() === 0 }, async () => {
+  const home = mkdtempSync(join(tmpdir(), 'wangcai-resume-kill-'));
+  const zsh = process.platform === 'darwin';
+  const env = { ...testEnv(home), SHELL: zsh ? '/bin/zsh' : '/bin/bash', ZDOTDIR: home };
+  const cli = (...args) => execFileSync(binary, ['server', ...args], { env, encoding: 'utf8', timeout: 10000, stdio: ['ignore', 'pipe', 'pipe'] });
+  const stores = join(home, '.local/share/wangcai/program-resume');
+  const program = 'eval';
+  const bin = join(home, 'resume-bin');
+  mkdirSync(bin, { recursive: true });
+  symlinkSync(process.execPath, join(bin, program));
+  writeFileSync(join(home, zsh ? '.zprofile' : '.bash_profile'), `export PATH="${zsh ? '$ZDOTDIR' : '$HOME'}/resume-bin:$PATH"\n`);
+  const cwd = join(home, 'project');
+  mkdirSync(cwd, { recursive: true });
+  const script = join(home, 'report.cjs');
+  writeFileSync(script, `
+const { createHash } = require('node:crypto');
+const [mode, directory, ...args] = process.argv.slice(2);
+if (mode === 'resume') {
+  console.log('RESUMED ' + JSON.stringify([process.argv0, ...args]));
+  process.stdin.resume();
+} else {
+  const token = process.env.OSC7577_TOKEN;
+  const encode = (value) => Buffer.from(value).toString('base64');
+  const argv = ['${program}', __filename, 'resume', directory, ...args].map(encode);
+  const body = 'pid=' + process.pid + ':time=' + Math.floor(Date.now() / 1000)
+    + ':argv=' + argv.join(',') + ':cwd=' + encode(directory);
+  const mac = createHash('sha256').update(body + ':' + token).digest('hex');
+  process.stdout.write('\\x1b]7577;' + body + ':mac=' + mac + '\\x1b\\\\');
+  console.log('REPORTER_PID=' + process.pid);
+  setTimeout(() => {}, 60000);
+}
+`);
+  const clients = [];
+  const connect = async () => {
+    const client = await new Client(JSON.parse(cli('start', '--json')).port).connect();
+    clients.push(client);
+    return client;
+  };
+  try {
+    const client = await connect();
+    const records = join(stores, readdirSync(stores)[0]);
+    const session = await client.rpc('create', { rows: 24, cols: 80, env: { ...(zsh ? { ZDOTDIR: home } : { HOME: home }) } });
+    await client.rpc('attach', { session_id: session.id });
+    const record = join(records, `${session.id}.json`);
+    const quote = (word) => "'" + word.replaceAll("'", "'\\''") + "'";
+    const command = [process.execPath, script, 'record', cwd, 'kept'].map(quote).join(' ');
+    const offset = client.raw(session.id).length;
+    await client.rpc('input', { session_id: session.id, data: command + '\r' });
+    await until(() => client.raw(session.id).slice(offset).includes('REPORTER_PID='), 'reporter pid');
+    await until(() => existsSync(record), 'record written');
+    const pid = Number(client.raw(session.id).match(/REPORTER_PID=(\d+)/)[1]);
+    // A restart kills the program before its terminal goes; the program keeps its record (no Clear) and the shell lives on.
+    process.kill(pid, 'SIGTERM');
+    await delay(2000);
+    assert.equal(existsSync(record), true, 'record survives the program being killed while its terminal lives');
+    cli('stop');
+    const restarted = await connect();
+    await restarted.rpc('attach', { session_id: session.id });
+    await until(() => restarted.raw(session.id).includes('RESUMED ' + JSON.stringify([program, 'kept'])), 'resume after restart');
+    assert.equal((await restarted.rpc('list')).find((item) => item.id === session.id)?.exit_code, null);
+    await restarted.rpc('close', { session_id: session.id });
+  } finally {
+    for (const client of clients) await client.close();
+    try { cli('stop'); } catch {}
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test('OSC 7577 is disabled for a macOS store with inherited access grants', {
   timeout: 30000, skip: process.platform !== 'darwin' || process.getuid() === 0,
 }, async () => {

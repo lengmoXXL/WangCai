@@ -486,21 +486,19 @@ impl Pane {
         Ok(())
     }
 
-    pub fn reap(&mut self) {
+    pub fn reap(&mut self, session_alive: bool) {
         let Some(saved) = &mut self.saved else {
             return;
         };
         match saved.state {
             SavedState::Deleting => {}
-            _ if saved.owner.is_live() => {
-                saved.state = SavedState::Active;
-                return;
-            }
+            // A restart can kill the program before its terminal goes; the record stays while the session lives.
+            SavedState::Active if session_alive => return,
             SavedState::Active => {
-                // The owner can receive its logout signal just before the node does.
                 saved.state = SavedState::Exited(Instant::now());
                 return;
             }
+            // The node can restart right after its shell exits; the grace keeps the record so that restart still resumes it.
             SavedState::Exited(at) if at.elapsed() < EXIT_GRACE => return,
             SavedState::Exited(_) => {}
         }
