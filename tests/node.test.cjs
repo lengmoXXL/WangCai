@@ -235,11 +235,8 @@ if (mode === 'resume') {
         'literal resume arguments and the terminal environment',
       );
       if (restart === 0) {
-        await until(
-          async () => (await restarted.rpc('list')).find((session) => session.id === failed.id)?.exit_code === 127,
-          'the missing program to fail',
-        );
-        assert.equal(existsSync(record(failed)), false);
+        await until(() => !existsSync(record(failed)), 'the missing program to drop its record');
+        assert.equal((await restarted.rpc('list')).find((session) => session.id === failed.id)?.exit_code, null);
       }
       const sessions = await restarted.rpc('list');
       const expected = restart === 0 ? [first.id, observed.id, failed.id] : [first.id, observed.id];
@@ -287,6 +284,7 @@ const { createHash } = require('node:crypto');
 const [mode, directory, ...args] = process.argv.slice(2);
 if (mode === 'resume') {
   console.log('RESUMED ' + JSON.stringify([process.argv0, ...args]));
+  console.log('RESUMED_PID=' + process.pid);
   process.stdin.resume();
 } else {
   const token = process.env.OSC7577_TOKEN;
@@ -328,7 +326,19 @@ if (mode === 'resume') {
     await restarted.rpc('attach', { session_id: session.id });
     await until(() => restarted.raw(session.id).includes('RESUMED ' + JSON.stringify([program, 'kept'])), 'resume after restart');
     assert.equal((await restarted.rpc('list')).find((item) => item.id === session.id)?.exit_code, null);
-    await restarted.rpc('close', { session_id: session.id });
+    // The resumed program ends; the shell it ran in stays, and keeps the record a restart resumes it from.
+    const resumed = Number(restarted.raw(session.id).match(/RESUMED_PID=(\d+)/)[1]);
+    process.kill(resumed, 'SIGTERM');
+    await until(() => { try { process.kill(resumed, 0); return false; } catch { return true; } }, 'the resumed program to end');
+    await restarted.rpc('input', { session_id: session.id, data: "printf 'ALIVE\\nALIVE\\n'\r" });
+    await until(() => restarted.raw(session.id).includes('ALIVE\r\nALIVE'), 'the shell to outlive the resumed program');
+    assert.equal(existsSync(record), true);
+    cli('stop');
+    const again = await connect();
+    await again.rpc('attach', { session_id: session.id });
+    await until(() => again.raw(session.id).includes('RESUMED ' + JSON.stringify([program, 'kept'])), 'resume after the program ended');
+    assert.equal((await again.rpc('list')).find((item) => item.id === session.id)?.exit_code, null);
+    await again.rpc('close', { session_id: session.id });
   } finally {
     for (const client of clients) await client.close();
     try { cli('stop'); } catch {}

@@ -287,30 +287,41 @@ pub fn restore(
     }
     let shell = command.get_shell();
     let cwd = terminal_directory(record.directory())?;
+    let pane = store.pane(&id, &record.env);
     let mut argv = Vec::new();
+    let quote = |word: &str| format!("'{}'", word.replace('\'', r"'\''"));
+    // Login startup can change both PATH and cwd. The cwd and argv travel as positional arguments.
+    // The program takes a subshell rather than the shell, which then becomes the terminal's interactive shell. A program
+    // the shell cannot run is reported, so the record goes with it.
     let run = match shell.rsplit('/').next() {
         // Zsh startup options can enable builtin resolution and override argv[0].
-        Some("zsh") => Some(
+        Some("zsh") => Some(format!(
             r#"\builtin cd -q -P -- "$1" || \builtin exit 126
                \builtin shift
-               \builtin unsetopt POSIX_BUILTINS &&
-               \builtin exec -a "$1" \command "$@""#,
-        ),
-        Some("bash" | "sh" | "dash") => Some(
+               \builtin unsetopt POSIX_BUILTINS
+               ( \builtin exec -a "$1" \command "$@" )
+               case $? in 126|127) \builtin printf '{report}';; esac
+               \builtin exec {shell} -i"#,
+            report = pane.failed_launch(),
+            shell = quote(&shell),
+        )),
+        Some("bash" | "sh" | "dash") => Some(format!(
             r#"\command cd -P -- "$1" || \command exit 126
                \command shift
-               \command exec "$@""#,
-        ),
+               ( \command exec "$@" )
+               case $? in 126|127) \command printf '{report}';; esac
+               \command exec {shell} -i"#,
+            report = pane.failed_launch(),
+            shell = quote(&shell),
+        )),
         _ => None,
     };
     if let Some(run) = run {
-        // Login startup can change both PATH and cwd. The cwd and argv travel as positional arguments.
-        argv.extend([shell.as_str(), "-ilc", run, "wangcai"].map(Into::into));
+        argv.extend([shell.as_str(), "-ilc", run.as_str(), "wangcai"].map(Into::into));
         argv.push(cwd.as_os_str().to_owned());
     }
     argv.extend(record.argv.iter().map(Into::into));
     *command.get_argv_mut() = argv;
-    let pane = store.pane(&id, &record.env);
     launch(
         Launch {
             id,
@@ -446,7 +457,8 @@ fn launch(
         let mut terminal = lock(&exited);
         terminal.exit_code = Some(code);
         if restoring && matches!(code, 126 | 127) {
-            // A launch that cannot run leaves a record worth dropping rather than preserving.
+            // A launch that cannot run leaves a record worth dropping rather than preserving. A restored pane's shell
+            // becomes the terminal's shell once its program ends, so an `exit 126` typed there drops the record too.
             if let Some(pane) = &mut terminal.resume
                 && let Err(error) = pane.clear()
             {

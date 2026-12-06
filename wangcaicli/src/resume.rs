@@ -364,6 +364,15 @@ impl Pane {
         }
     }
 
+    /// The report the shell of a restored program prints when it cannot run the program, which drops the record.
+    pub fn failed_launch(&self) -> String {
+        let body = "clear=1";
+        format!(
+            r"\033]7577;{body}:mac={}\033\\",
+            mac(body.as_bytes(), &self.token)
+        )
+    }
+
     fn update(
         &mut self,
         bytes: &[u8],
@@ -374,11 +383,18 @@ impl Pane {
         let Some(body) = authenticated(bytes, &self.token) else {
             return Ok(());
         };
+        let report = parse(body);
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-        let Some(time) = number(body, b"time=").filter(|time| now.abs_diff(*time) <= TIME_WINDOW)
-        else {
-            return Ok(());
+        let Some(time) = number(body, b"time=") else {
+            // The shell of a restored program reports a program it cannot run without a time.
+            return match report {
+                Some(Report::Clear) => self.clear(),
+                _ => Ok(()),
+            };
         };
+        if now.abs_diff(time) > TIME_WINDOW {
+            return Ok(());
+        }
         let Some(pid) = number(body, b"pid=") else {
             return Ok(());
         };
@@ -386,7 +402,7 @@ impl Pane {
             return Ok(());
         }
 
-        match (parse(body), Owner::find(pid, session)) {
+        match (report, Owner::find(pid, session)) {
             (Some(Report::Command { argv, cwd }), Some(owner)) => {
                 let cwd = cwd.map(Directory::Reported).or_else(|| {
                     let observed = crate::terminal::process_cwd(pid as u32).ok()?;
@@ -570,16 +586,19 @@ fn process_start(pid: i32) -> Option<(u64, u64)> {
 fn authenticated<'a>(report: &'a [u8], token: &str) -> Option<&'a [u8]> {
     let (prefix, reported) = report.split_last_chunk::<64>()?;
     let body = prefix.strip_suffix(b":mac=")?;
-    let mut digest = Sha256::new();
-    digest.update(body);
-    digest.update(b":");
-    digest.update(token);
-    let expected = format!("{:x}", digest.finalize());
-    let mismatch = expected
+    let mismatch = mac(body, token)
         .bytes()
         .zip(reported)
         .fold(0, |diff, (a, b)| diff | (a ^ b));
     (mismatch == 0).then_some(body)
+}
+
+fn mac(body: &[u8], token: &str) -> String {
+    let mut digest = Sha256::new();
+    digest.update(body);
+    digest.update(b":");
+    digest.update(token);
+    format!("{:x}", digest.finalize())
 }
 
 fn number<T: str::FromStr>(body: &[u8], key: &[u8]) -> Option<T> {
