@@ -13,17 +13,17 @@ const chrome = { background: '#1a1b1e', foreground: '#e8e8e8', muted: '#9a9a9a',
  * The window a run that finds no Core says what it is doing in: what the install is on, how far its three steps
  * are, and the command behind it. The window carries a page of its own only until Core's page can take over.
  */
-export function bootstrap() {
+export function bootstrap(unfocused = false) {
   const window = new BrowserWindow({
     width: 360, height: 104, frame: false, resizable: false, maximizable: false, fullscreenable: false,
-    center: true, backgroundColor: chrome.background, show: false,
+    center: true, backgroundColor: chrome.background, show: false, focusable: !unfocused,
     webPreferences: { preload: join(__dirname, '../preload/preload.js') },
   });
   let state: { stage: InstallStage; message?: string } = { stage: 'cloning' };
   const push = () => { if (!window.isDestroyed()) window.webContents.send(link.channel, topic, state); };
   // The first reports come before the page can be drawn, so what is remembered here goes out when it can be.
   window.webContents.on('did-finish-load', push);
-  window.once('ready-to-show', () => window.show());
+  window.once('ready-to-show', () => { if (unfocused) window.showInactive(); else window.show(); });
   void window.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(page())}`);
   return {
     report(stage: InstallStage, message?: string) {

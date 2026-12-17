@@ -8,9 +8,10 @@
 
 ## 壳与 Core
 
-App（本仓库）负责窗口、preload 桥、打包和安装。Core 加载 `init.ts` 后把安装清单和启动入口交给壳，并负责机器连接（含远端 agent）、
-工作区、标签和窗口界面。壳通过 `CoreHost` 提供装好的插件和 Electron 能力。两边共享的桥接契约（scheme、topic、channel、`contractVersion`
-与跨桥的类型）在 [@lengmoxxl/sdk](https://www.npmjs.com/package/@lengmoxxl/sdk) 的 `bridge` 模块。
+App（本仓库）负责 preload 桥、打包和安装。Core 加载 `init.ts` 后把安装清单和启动入口交给壳，并负责机器连接（含远端 agent）、
+工作区、标签、窗口界面以及窗口本身（`BrowserWindow`、菜单、导航策略和窗口状态）。壳通过 `CoreHost` 提供装好的插件和 Electron
+能力。两边共享的桥接契约（scheme、topic、channel、`contractVersion` 与跨桥的类型）在
+[@lengmoxxl/sdk](https://www.npmjs.com/package/@lengmoxxl/sdk) 的 `bridge` 模块。
 
 壳先确认数据目录里有没有构建好的 Core。首次安装时，壳读取 `init.ts` 的代理和镜像设置，再 clone 仓库并用自带的
 Node 构建到 `plugins/core`。源码和构建结果（`dist`）放在同一目录，启动时直接加载。插件页里 Core
@@ -22,9 +23,9 @@ Node 构建到 `plugins/core`。源码和构建结果（`dist`）放在同一目
 
 ```text
 App 所在机器
-  壳 Electron Main（窗口、preload 桥、打包、装插件、Core 加载与重建）
-        | CoreHost：协议、session、系统、已装插件目录
-  Core Main（读取 init.ts、插件 main.cjs、连接池、agent 安装）
+  壳 Electron Main（preload 桥、打包、装插件、Core 加载与重建、提供 Electron 能力）
+        | CoreHost：协议、session、系统、已装插件目录、窗口能力
+  Core Main（读取 init.ts、插件 main.cjs、连接池、agent 安装、窗口管理）
         | preload + Electron IPC：请求、结果与事件
   Core Renderer（窗口内容、工作区、插件 ui.js）
         | SDK

@@ -13,21 +13,45 @@ exports.makeCoreRepo = (home) => {
   mkdirSync(directory, { recursive: true });
   writeFileSync(join(directory, 'package.json'), JSON.stringify({ name: 'wangcai-core', private: true, scripts: { build: 'node build.mjs' } }, null, 2));
   const main = `
-const { join } = require('node:path');
+const { isAbsolute, join, relative, resolve } = require('node:path');
 const { pathToFileURL } = require('node:url');
 exports.prepare = async ({ config: directory }) => {
   const { default: config } = await import(pathToFileURL(join(directory, 'init.ts')).href);
   return {
     network: {},
     plugins: [],
-    activate: async () => ({
-      contract: ${contractVersion},
-      dispatch(method) {
+    activate: async (host) => {
+      const dispatch = (method) => {
         if (method === 'config') return { theme: { background: '#191a1b' } };
         if (method === 'test-config') return config;
-      },
-      dispose: async () => {},
-    }),
+      };
+      if (host.browser) {
+        const browser = host.browser;
+        const ui = join(__dirname, 'ui');
+        host.protocol.handle('wangcai-core', (request) => {
+          const url = new URL(request.url);
+          const path = resolve(ui, decodeURIComponent(url.pathname).replace(/^\\/+/, '') || 'index.html');
+          const local = relative(ui, path);
+          if (!local || local.startsWith('..') || isAbsolute(local)) return new Response('Not found', { status: 404 });
+          return host.fetch(pathToFileURL(path).toString());
+        });
+        browser.Menu.setApplicationMenu(browser.Menu.buildFromTemplate([]));
+        browser.ipcMain.handle('wangcai:invoke', (_event, method, ...args) => dispatch(method, ...args));
+        const win = new browser.BrowserWindow({
+          width: 1180, height: 780, backgroundColor: '#191a1b', title: '旺财', titleBarStyle: 'hiddenInset',
+          show: !browser.unfocused, focusable: !browser.unfocused,
+          webPreferences: { preload: browser.preload },
+        });
+        await win.loadURL('wangcai-core://core/index.html');
+      }
+      return {
+        contract: ${contractVersion},
+        dispatch,
+        send() {},
+        focusWindow() {},
+        dispose: async () => {},
+      };
+    },
   };
 };
 `;

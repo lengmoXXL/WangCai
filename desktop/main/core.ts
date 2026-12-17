@@ -1,19 +1,10 @@
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import type { BrowserWindow, IpcMain, Menu } from 'electron';
 import type { InstallStage, InstallStatus, Network } from '@lengmoxxl/sdk/bridge';
 import type { InstalledPlugin, PluginSpec } from './plugins';
 import { TRANSFER_LIMITS, buildEnvironment, mirroredUrl, npm, run, withProxy } from './spawn';
-
-export type WindowOpenRequest = {
-  id: string; workspaceId: string; title?: string;
-  // Both travel so an older shell can build the route from workspaceId while a newer one loads path.
-  path?: string;
-  options?: {
-    width?: number; height?: number; minWidth?: number; minHeight?: number; parent?: boolean;
-    offset?: { x?: number; y?: number };
-  };
-};
 
 /**
  * The host this app lends, written here rather than imported from Core's own host.ts: both sides reach the SDK
@@ -30,22 +21,21 @@ export interface CoreHost {
   fetch(url: string): Promise<Response>;
   send(topic: string, data: unknown, window?: string): void;
   openExternal(url: string): Promise<void>;
-  reload(): void;
-  fullscreen(window?: string): boolean;
-  window?: {
-    open(request: WindowOpenRequest): Promise<void>;
-    focus(id: string): void;
-    close(id: string): void;
+  browser: {
+    BrowserWindow: typeof BrowserWindow;
+    Menu: typeof Menu;
+    ipcMain: IpcMain;
+    preload: string;
+    unfocused: boolean;
   };
 }
 
-interface Core {
+export interface Core {
   /** The contract this build answers, or none for a build made before the number existed. */
   contract?: number;
-  dispatch(method: string, ...args: unknown[]): unknown;
-  dispatchFrom?(window: string, method: string, ...args: unknown[]): unknown;
   windowClosing?(window: string): Promise<void> | void;
-  windowClosed?(window: string): void;
+  send?(topic: string, data?: unknown, window?: string): void;
+  focusWindow?(id: string): void;
   dispose(): Promise<void>;
 }
 

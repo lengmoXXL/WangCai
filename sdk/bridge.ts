@@ -14,11 +14,11 @@ export const uiFont = 'Menlo, monospace';
 // A notification card's life; Core drops a repeat of the same news within this window.
 export const notifyLife = 5000;
 
-// The shell draws the window out of Core's own bundle, which it serves under this scheme; the other two are
-// what Core answers for itself. The shell declares all three privileged before it is ready.
+// The page is served out of Core's own bundle under this scheme, by Core when it owns the window and by an older
+// shell otherwise. The shell declares all three privileged before it is ready.
 export const coreScheme = 'wangcai-core';
 export const pluginScheme = 'wangcai-plugin';
-// The shell serves this document for a plugin to frame as a preview of an HTML file.
+// Core serves this document for a plugin to frame as a preview of an HTML file.
 export const previewScheme = 'wangcai-preview';
 
 // A plugin's own files: one host under its scheme, one directory per plugin.
