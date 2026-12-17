@@ -5,6 +5,16 @@ import type { InstallStage, InstallStatus, Network } from '@lengmoxxl/sdk/bridge
 import type { InstalledPlugin, PluginSpec } from './plugins';
 import { TRANSFER_LIMITS, buildEnvironment, mirroredUrl, npm, run, withProxy } from './spawn';
 
+export type WindowOpenRequest = {
+  id: string; workspaceId: string; title?: string;
+  // Both travel so an older shell can build the route from workspaceId while a newer one loads path.
+  path?: string;
+  options?: {
+    width?: number; height?: number; minWidth?: number; minHeight?: number; parent?: boolean;
+    offset?: { x?: number; y?: number };
+  };
+};
+
 /**
  * The host this app lends, written here rather than imported from Core's own host.ts: both sides reach the SDK
  * through their own copy of it, so `Network` from one is not the same type as `Network` from the other.
@@ -23,7 +33,7 @@ export interface CoreHost {
   reload(): void;
   fullscreen(window?: string): boolean;
   window?: {
-    open(request: { id: string; workspaceId: string; title?: string }): Promise<void>;
+    open(request: WindowOpenRequest): Promise<void>;
     focus(id: string): void;
     close(id: string): void;
   };
@@ -34,6 +44,7 @@ interface Core {
   contract?: number;
   dispatch(method: string, ...args: unknown[]): unknown;
   dispatchFrom?(window: string, method: string, ...args: unknown[]): unknown;
+  windowClosing?(window: string): Promise<void> | void;
   windowClosed?(window: string): void;
   dispose(): Promise<void>;
 }

@@ -5,7 +5,7 @@ import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { Profile } from '@lengmoxxl/sdk';
 import { contractVersion, coreId, coreScheme, fullscreenTopic, installStatusesTopic, link, pluginPageTopic, pluginScheme, previewScheme, type InstallStage, type InstallStatus, type Network } from '@lengmoxxl/sdk/bridge';
-import { coreDirectory, coreReady, installCore, loadCore, type CoreHost } from './core';
+import { coreDirectory, coreReady, installCore, loadCore, type CoreHost, type WindowOpenRequest } from './core';
 import { bootstrap } from './bootstrap';
 import { bootstrapNetwork, networkOf } from './network';
 import { pluginInstaller } from './plugins';
@@ -169,7 +169,7 @@ else {
       win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
       win.webContents.on('will-navigate', (event) => event.preventDefault());
     };
-    let openDetachedWindow: (request: { id: string; workspaceId: string; title?: string }) => Promise<void>;
+    let openDetachedWindow: (request: WindowOpenRequest) => Promise<void>;
     const host: CoreHost = {
       paths: { storage: storageDirectory },
       version: app.getVersion(),
@@ -220,33 +220,37 @@ else {
     }
     openDetachedWindow = async (request) => {
       if (windows.has(request.id)) return;
-      const parent = windows.get('main');
-      const at = parent && !parent.isDestroyed() ? parent.getBounds() : undefined;
-      const child = new BrowserWindow({
-        width: 980, height: 720,
-        x: at ? at.x + 32 : undefined, y: at ? at.y + 32 : undefined,
-        minWidth: 740, minHeight: 460,
-        parent: parent && !parent.isDestroyed() ? parent : undefined,
+      const options = request.options ?? {};
+      const offset = options.offset ?? {};
+      const mainWindow = windows.get('main');
+      const at = mainWindow && !mainWindow.isDestroyed() ? mainWindow.getBounds() : undefined;
+      const parent = options.parent && mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
+      const detached = new BrowserWindow({
+        width: options.width ?? 980, height: options.height ?? 720,
+        x: at ? at.x + (offset.x ?? 32) : undefined, y: at ? at.y + (offset.y ?? 32) : undefined,
+        minWidth: options.minWidth ?? 740, minHeight: options.minHeight ?? 460,
+        parent,
         backgroundColor: frameBackground,
         title: request.title ? `旺财 — ${request.title}` : '旺财', titleBarStyle: 'hiddenInset',
         show: !unfocused, focusable: !unfocused,
         webPreferences: { preload: join(__dirname, '../preload/preload.js') },
       });
-      const contentId = child.webContents.id;
-      registerWindow(request.id, child);
-      attachWindow(request.id, child);
-      child.on('page-title-updated', (event) => event.preventDefault());
-      if (unfocused) child.showInactive();
-      child.on('closed', () => {
+      const contentId = detached.webContents.id;
+      registerWindow(request.id, detached);
+      attachWindow(request.id, detached);
+      detached.on('page-title-updated', (event) => event.preventDefault());
+      if (unfocused) detached.showInactive();
+      detached.on('closed', () => {
         windows.delete(request.id);
         windowIds.delete(contentId);
         fullscreenStates.delete(request.id);
         running.windowClosed?.(request.id);
       });
       try {
-        await child.loadURL(`${coreScheme}://core/index.html?detached=${encodeURIComponent(request.workspaceId)}`);
+        const page = request.path ?? `index.html?detached=${encodeURIComponent(request.workspaceId)}`;
+        await detached.loadURL(`${coreScheme}://core/${page.replace(/^\/+/, '')}`);
       } catch (error) {
-        if (!child.isDestroyed()) child.destroy();
+        if (!detached.isDestroyed()) detached.destroy();
         throw error;
       }
     };
@@ -278,21 +282,29 @@ else {
     bootstrapWindow = undefined;
     if (unfocused) win.showInactive();
     if (maximized) win.maximize();
+    const closeDetachedWindows = async () => {
+      if (running.windowClosing) {
+        await running.windowClosing('main');
+        return;
+      }
+      // Older Core builds have no close hook; close the windows they left with the main window.
+      const detachedWindows = [...windows.values()].filter((opened) => opened !== win && !opened.isDestroyed());
+      await Promise.all(detachedWindows.map((detached) => new Promise<void>((resolve) => {
+        detached.once('closed', () => resolve());
+        detached.close();
+      })));
+    };
     let closingMain = false;
+    let readyToCloseMain = false;
     win.on('close', (event) => {
-      const children = [...windows.values()].filter((child) => child !== win && !child.isDestroyed());
-      if (!closingMain && children.length) {
+      if (!readyToCloseMain) {
         event.preventDefault();
+        if (closingMain) return;
         closingMain = true;
-        let remaining = children.length;
-        const childClosed = () => {
-          if (--remaining > 0) return;
+        void closeDetachedWindows().catch((error) => console.error('Window close:', error)).finally(() => {
+          readyToCloseMain = true;
           if (!win.isDestroyed()) win.close();
-        };
-        for (const child of children) {
-          child.once('closed', childClosed);
-          child.close();
-        }
+        });
         return;
       }
       if (!win.isDestroyed()) {
@@ -327,12 +339,9 @@ else {
       if (cleaned) return;
       event.preventDefault();
       cleanup ??= (async () => {
-        const children = [...windows.values()].filter((child) => child !== win && !child.isDestroyed());
-        await Promise.all(children.map((child) => new Promise<void>((resolve) => {
-          child.once('closed', () => resolve());
-          child.close();
-        })));
+        await closeDetachedWindows().catch((error) => console.error('Window close:', error));
         try { await running.dispose(); } catch {}
+        readyToCloseMain = true;
         cleaned = true;
         app.quit();
       })();
