@@ -171,11 +171,6 @@ else {
       await refuse('Core 版本过旧', `这个 Core 面向的契约是 ${running.contract ?? '更早的版本'}，当前是 ${contractVersion}。`);
       return;
     }
-    // Contract 3 also covers older Cores that predate Core owning the window; those do not return the window hooks.
-    if (typeof running.send !== 'function' || typeof running.focusWindow !== 'function') {
-      await refuse('Core 版本过旧', '这个 Core 还不支持由自己管理窗口，请更新核心组件。');
-      return;
-    }
     for (const { topic, data, windowId } of pendingSends.splice(0)) running.send?.(topic, data, windowId);
     bootstrapWindow?.destroy();
     bootstrapWindow = undefined;
