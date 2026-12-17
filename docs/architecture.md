@@ -39,6 +39,7 @@ CLI：启动后台进程，或经 WebSocket 查询状态、停止服务、列出
 返回值或错误再传回；后端 `context.ui.publish` 对应前端 `context.ui.subscribe`。
 
 `context.global` 是跨插件总线：工作区 provider 用它发布活动工作区，文件视图等插件据此切换内容。
+`context.window` 是同一套总线的窗口通道：只发给当前窗口及其插件，用于文件点击等窗口内交互。
 
 控制请求用 JSON，以请求 id 对应结果或错误；终端快照与输出用二进制消息，快照重建屏幕，
 后续输出按序更新终端模拟器。

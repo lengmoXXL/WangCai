@@ -7,7 +7,8 @@ SDK 连接本机或 SSH 机器上的旺财后台进程，提供终端、文件�
 
 | 成员 | 说明 |
 | --- | --- |
-| `global` | 公共 `Bus`，跨插件与前后端通信 |
+| `global` | 公共 `Bus`，广播到所有窗口与前后端 |
+| `window` | 窗口 `Bus`，只在当前窗口（及其插件）之间收发 |
 | `ui.handle<T>(method, handler)` | 后端注册方法，返回取消注册的 `Dispose` |
 | `ui.publish(topic, data)` | 后端向本插件 UI 发事件，对应前端 `ui.subscribe` |
 | `ui.subscribe<T>(topic, callback)` | 前端订阅本插件后端事件，返回取消订阅的函数 |
@@ -21,7 +22,14 @@ SDK 连接本机或 SSH 机器上的旺财后台进程，提供终端、文件�
 请求与事件传可结构化克隆的数据，不传函数、DOM、Pty 或连接实例。
 
 `ui.handle` 注册的方法名不能含 `:`；`ui.publish` 与 `ui.subscribe` 的主题由宿主加插件 id 前缀，
-`global` 用原始主题，自定义主题要自己加命名空间（如 `directory-demo:opened`）。
+`global` 与 `window` 用原始主题，自定义主题要自己加命名空间（如 `directory-demo:opened`）。
+
+`global` 和 `window` 是两个分开的通道，同一主题名不会互相串台：
+
+- `global` 发给所有窗口的插件与前后端，跨窗口共享状态（工作区列表、状态、主题等）用它。
+- `window` 只发给发起事件的窗口及其插件；后端从 `ui.handle`、`keys` 或窗口订阅回调里发布时，发往当前窗口
+  （这些回调安排的异步任务沿用来源窗口）。在 `activate` 里启动、没有来源窗口的后台任务不能在 `window` 上发布。
+  窗口订阅回调执行时当前窗口是事件来源窗口。
 
 `workspaceAlias` 是导出常量，值 `@workspace`；没有当前工作区时 `request` 抛错。workspace provider 约定实现
 `cwd({ workspaceId })` 返回该工作区目录，消费方用它取 cwd，不必关心工作区由哪个插件、哪种终端实现承载。
@@ -118,14 +126,14 @@ provider 要保证工作区 id 在来自所有 provider 的行中唯一。
 
 公共主题约定如下：
 
-| 主题 | 数据或约定 |
-| --- | --- |
-| `workspaces` | 行变化时发布，App 重新请求列表 |
-| `workspace:active` | provider 发布 `WorkspaceActive \| null` |
-| `workspace:query` | 视图请求 provider 再发布当前工作区 |
-| `workspace-status` | provider 发布 `{ id, status }`，`status` 与 `WorkspaceRow.status` 同义，宿主就地更新那一行 |
-| `workspace-git` | provider 发布 `{ id, git }`，`git` 是 `{ branch, ahead, behind, dirty }`：分支名、待推送与待拉取的提交数、工作区有没有改动；`null` 表示这个工作区不是仓库 |
-| `onclick` | `FileClick` |
+| 主题 | 通道 | 数据或约定 |
+| --- | --- | --- |
+| `workspaces` | `global` | 行变化时发布，App 重新请求列表 |
+| `workspace:active` | `global` | provider 发布 `WorkspaceActive \| null` |
+| `workspace:query` | `global` | 视图请求 provider 再发布当前工作区 |
+| `workspace-status` | `global` | provider 发布 `{ id, status }`，`status` 与 `WorkspaceRow.status` 同义，宿主就地更新那一行 |
+| `workspace-git` | `global` | provider 发布 `{ id, git }`，`git` 是 `{ branch, ahead, behind, dirty }`：分支名、待推送与待拉取的提交数、工作区有没有改动；`null` 表示这个工作区不是仓库 |
+| `onclick` | `window` | `FileClick` |
 
 表中按 `{ id, … }` 直接写出形状的载荷是主题自己的，不由 SDK 导出类型描述。
 
