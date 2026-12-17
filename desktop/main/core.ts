@@ -18,16 +18,23 @@ export interface CoreHost {
   install(ids: string[]): Promise<boolean>;
   protocol: { handle(scheme: string, handler: (request: Request) => Response | Promise<Response>): void };
   fetch(url: string): Promise<Response>;
-  send(topic: string, data: unknown): void;
+  send(topic: string, data: unknown, window?: string): void;
   openExternal(url: string): Promise<void>;
   reload(): void;
-  fullscreen(): boolean;
+  fullscreen(window?: string): boolean;
+  window?: {
+    open(request: { id: string; workspaceId: string; title?: string }): Promise<void>;
+    focus(id: string): void;
+    close(id: string): void;
+  };
 }
 
 interface Core {
   /** The contract this build answers, or none for a build made before the number existed. */
   contract?: number;
   dispatch(method: string, ...args: unknown[]): unknown;
+  dispatchFrom?(window: string, method: string, ...args: unknown[]): unknown;
+  windowClosed?(window: string): void;
   dispose(): Promise<void>;
 }
 

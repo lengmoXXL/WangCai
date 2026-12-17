@@ -78,7 +78,7 @@ test('the space under the rows names what it can open and what it can group, and
     assert.deepEqual(await items(), ['新建 本机', '新建分组'], 'what can be opened is named as a creation, and a group is made beside it');
     await page.keyboard.press('Escape');
     await page.getByRole('tablist', { name: '工作区' }).getByRole('tab').first().click({ button: 'right' });
-    assert.deepEqual(await items(), ['重命名', '关闭工作区'], 'with no groups, a row is renamed or closed from its menu');
+    assert.deepEqual(await items(), ['重命名', '拆出窗口', '关闭工作区'], 'with no groups, a row is renamed, detached or closed from its menu');
   } finally {
     await desktop?.close();
     rmSync(home, { recursive: true, force: true });

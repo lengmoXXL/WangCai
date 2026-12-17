@@ -20,9 +20,18 @@ protocol.registerSchemesAsPrivileged([
   { scheme: pluginScheme, privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true } },
   { scheme: previewScheme, privileges: { standard: true, secure: true } },
 ]);
-let window: BrowserWindow | undefined;
-// A Core event can outlive the window that would show it.
-const send = (topic: string, data?: unknown) => { if (window && !window.isDestroyed()) window.webContents.send(link.channel, topic, data); };
+const windows = new Map<string, BrowserWindow>();
+const windowIds = new Map<number, string>();
+const fullscreenStates = new Map<string, boolean>();
+// A Core event can outlive a window, or belong to just one of them.
+const send = (topic: string, data?: unknown, windowId?: string) => {
+  if (windowId !== undefined) {
+    const win = windows.get(windowId);
+    if (win && !win.isDestroyed()) win.webContents.send(link.channel, topic, data);
+    return;
+  }
+  for (const win of windows.values()) if (!win.isDestroyed()) win.webContents.send(link.channel, topic, data);
+};
 
 // Where this run keeps the files it writes. A development run can be pointed somewhere else, so it cannot
 // change the files an installed app is using.
@@ -38,7 +47,7 @@ const windowStatePath = join(storageDirectory, 'window-state.json');
 if (homeOverride) app.setPath('userData', userDataDirectory);
 if (!app.requestSingleInstanceLock()) app.quit();
 else {
-  app.on('second-instance', () => { window?.show(); window?.focus(); });
+  app.on('second-instance', () => { const main = windows.get('main'); main?.show(); main?.focus(); });
   void app.whenReady().then(async () => {
     if (!app.isPackaged) app.dock?.setIcon(join(app.getAppPath(), 'build/icon.png'));
     // The tests launch the app with --unfocused, so that driving its window never takes the focus of whoever
@@ -53,7 +62,7 @@ else {
     // What the window tells the page about its chrome, and what it is asked when a page loads again. Remembered
     // rather than read back from the window: the window a test runs never comes to the front, and the system
     // refuses to put that one in full screen at all.
-    let fullscreen = false;
+    let frameBackground = '#191a1b';
     let rebuilding = false;
     // What the shell says about installing Core before there is a page of Core's to say it in.
     let bootstrapWindow: ReturnType<typeof bootstrap> | undefined;
@@ -136,6 +145,31 @@ else {
       storage: storageDirectory, node, network,
       report: (rows) => { pluginRows = rows; send(installStatusesTopic, statuses()); },
     });
+    const registerWindow = (id: string, win: BrowserWindow) => {
+      windows.set(id, win);
+      windowIds.set(win.webContents.id, id);
+      fullscreenStates.set(id, false);
+    };
+    const attachWindow = (id: string, win: BrowserWindow) => {
+      win.on('enter-full-screen', () => { fullscreenStates.set(id, true); send(fullscreenTopic, true, id); });
+      win.on('leave-full-screen', () => { fullscreenStates.set(id, false); send(fullscreenTopic, false, id); });
+      // The menu bar holds no clipboard roles, so the app serves those shortcuts itself.
+      const editing: Record<string, () => void> = {
+        c: () => win.webContents.copy(),
+        v: () => win.webContents.paste(),
+        a: () => win.webContents.selectAll(),
+      };
+      win.webContents.on('before-input-event', (event, input) => {
+        if (!input.meta || input.control || input.alt || input.type !== 'keyDown') return;
+        const command = editing[input.key.toLowerCase()];
+        if (!command) return;
+        event.preventDefault();
+        command();
+      });
+      win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+      win.webContents.on('will-navigate', (event) => event.preventDefault());
+    };
+    let openDetachedWindow: (request: { id: string; workspaceId: string; title?: string }) => Promise<void>;
     const host: CoreHost = {
       paths: { storage: storageDirectory },
       version: app.getVersion(),
@@ -159,8 +193,21 @@ else {
         if (address.protocol !== 'http:' && address.protocol !== 'https:') throw new Error(`Only http and https links open in a browser: ${url}`);
         await shell.openExternal(address.toString());
       },
-      reload: () => window?.webContents.reload(),
-      fullscreen: () => fullscreen,
+      reload: () => {
+        for (const win of windows.values()) if (!win.isDestroyed()) win.webContents.reload();
+      },
+      fullscreen: (windowId = 'main') => fullscreenStates.get(windowId) ?? false,
+      window: {
+        open: (request) => openDetachedWindow(request),
+        focus: (id) => {
+          const win = windows.get(id);
+          if (!win || win.isDestroyed()) return;
+          if (win.isMinimized()) win.restore();
+          win.show();
+          win.focus();
+        },
+        close: (id) => { windows.get(id)?.close(); },
+      },
     };
     const running = await prepared.activate(host).catch(async (error: Error) => {
       await refuse('Core 启动失败', error.message);
@@ -171,6 +218,38 @@ else {
       await refuse('Core 版本过旧', `这个 Core 面向的契约是 ${running.contract ?? '更早的版本'}，当前是 ${contractVersion}。`);
       return;
     }
+    openDetachedWindow = async (request) => {
+      if (windows.has(request.id)) return;
+      const parent = windows.get('main');
+      const at = parent && !parent.isDestroyed() ? parent.getBounds() : undefined;
+      const child = new BrowserWindow({
+        width: 980, height: 720,
+        x: at ? at.x + 32 : undefined, y: at ? at.y + 32 : undefined,
+        minWidth: 740, minHeight: 460,
+        parent: parent && !parent.isDestroyed() ? parent : undefined,
+        backgroundColor: frameBackground,
+        title: request.title ? `旺财 — ${request.title}` : '旺财', titleBarStyle: 'hiddenInset',
+        show: !unfocused, focusable: !unfocused,
+        webPreferences: { preload: join(__dirname, '../preload/preload.js') },
+      });
+      const contentId = child.webContents.id;
+      registerWindow(request.id, child);
+      attachWindow(request.id, child);
+      child.on('page-title-updated', (event) => event.preventDefault());
+      if (unfocused) child.showInactive();
+      child.on('closed', () => {
+        windows.delete(request.id);
+        windowIds.delete(contentId);
+        fullscreenStates.delete(request.id);
+        running.windowClosed?.(request.id);
+      });
+      try {
+        await child.loadURL(`${coreScheme}://core/index.html?detached=${encodeURIComponent(request.workspaceId)}`);
+      } catch (error) {
+        if (!child.isDestroyed()) child.destroy();
+        throw error;
+      }
+    };
     // The page the window draws is Core's own bundle, out of the directory this run picked.
     const ui = join(directory, 'ui');
     protocol.handle(coreScheme, async (request) => {
@@ -182,6 +261,7 @@ else {
     });
     // The window's own ground comes from the theme Core merged, now that a Core is running to answer for it.
     const { theme: mergedTheme } = await running.dispatch('config') as Profile;
+    frameBackground = mergedTheme.background;
     const { maximized, ...bounds } = existsSync(windowStatePath) ? JSON.parse(readFileSync(windowStatePath, 'utf8')) : { width: 1180, height: 780 };
     const win = new BrowserWindow({
       ...bounds, minWidth: 740, minHeight: 460,
@@ -189,37 +269,48 @@ else {
       show: !unfocused, focusable: !unfocused,
       webPreferences: { preload: join(__dirname, '../preload/preload.js') },
     });
-    window = win;
+    const winContentId = win.webContents.id;
+    registerWindow('main', win);
+    attachWindow('main', win);
     // The window that said what the install was doing goes away now that this one exists: a run whose windows are
     // all gone quits, which is why it is not destroyed the moment the install ends.
     bootstrapWindow?.destroy();
     bootstrapWindow = undefined;
     if (unfocused) win.showInactive();
-    win.on('enter-full-screen', () => { fullscreen = true; send(fullscreenTopic, true); });
-    win.on('leave-full-screen', () => { fullscreen = false; send(fullscreenTopic, false); });
     if (maximized) win.maximize();
-    win.on('close', () => {
-      writeFileSync(`${windowStatePath}.tmp`, JSON.stringify({ ...win.getNormalBounds(), maximized: win.isMaximized() }));
-      renameSync(`${windowStatePath}.tmp`, windowStatePath);
+    let closingMain = false;
+    win.on('close', (event) => {
+      const children = [...windows.values()].filter((child) => child !== win && !child.isDestroyed());
+      if (!closingMain && children.length) {
+        event.preventDefault();
+        closingMain = true;
+        let remaining = children.length;
+        const childClosed = () => {
+          if (--remaining > 0) return;
+          if (!win.isDestroyed()) win.close();
+        };
+        for (const child of children) {
+          child.once('closed', childClosed);
+          child.close();
+        }
+        return;
+      }
+      if (!win.isDestroyed()) {
+        writeFileSync(`${windowStatePath}.tmp`, JSON.stringify({ ...win.getNormalBounds(), maximized: win.isMaximized() }));
+        renameSync(`${windowStatePath}.tmp`, windowStatePath);
+      }
     });
-    win.on('closed', () => { window = undefined; });
-    // The menu bar holds no clipboard roles, so the app serves those shortcuts itself.
-    const editing: Record<string, () => void> = {
-      c: () => win.webContents.copy(),
-      v: () => win.webContents.paste(),
-      a: () => win.webContents.selectAll(),
-    };
-    win.webContents.on('before-input-event', (event, input) => {
-      if (!input.meta || input.control || input.alt || input.type !== 'keyDown') return;
-      const command = editing[input.key.toLowerCase()];
-      if (!command) return;
-      event.preventDefault();
-      command();
+    win.on('closed', () => {
+      windows.delete('main');
+      windowIds.delete(winContentId);
+      fullscreenStates.delete('main');
+      running.windowClosed?.('main');
     });
-    win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
-    win.webContents.on('will-navigate', (event) => event.preventDefault());
     // One name comes over the wire, and one table answers it: Core's, which the app only forwards to.
-    ipcMain.handle(link.invoke, (_event, method: string, ...args: unknown[]) => running.dispatch(method, ...args));
+    ipcMain.handle(link.invoke, (event, method: string, ...args: unknown[]) => {
+      const id = windowIds.get(event.sender.id) ?? 'main';
+      return running.dispatchFrom ? running.dispatchFrom(id, method, ...args) : running.dispatch(method, ...args);
+    });
     Menu.setApplicationMenu(Menu.buildFromTemplate([
       { label: '旺财', submenu: [
         { role: 'about' },
@@ -227,7 +318,7 @@ else {
         { role: 'quit' },
       ] },
       { label: '视图', submenu: [
-        { label: '插件', click: () => send(pluginPageTopic) },
+        { label: '插件', click: () => send(pluginPageTopic, undefined, 'main') },
       ] },
     ]));
     let cleaned = false;
@@ -235,7 +326,16 @@ else {
     app.on('before-quit', (event) => {
       if (cleaned) return;
       event.preventDefault();
-      cleanup ??= running.dispose().then(() => undefined, () => undefined).finally(() => { cleaned = true; app.quit(); });
+      cleanup ??= (async () => {
+        const children = [...windows.values()].filter((child) => child !== win && !child.isDestroyed());
+        await Promise.all(children.map((child) => new Promise<void>((resolve) => {
+          child.once('closed', () => resolve());
+          child.close();
+        })));
+        try { await running.dispose(); } catch {}
+        cleaned = true;
+        app.quit();
+      })();
     });
     await win.loadURL(`${coreScheme}://core/index.html`);
   }).catch((error) => { console.error(error); app.quit(); });
