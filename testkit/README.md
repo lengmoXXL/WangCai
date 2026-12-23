@@ -1,20 +1,22 @@
 # @lengmoxxl/wangcai-testkit
 
-插件测试用：替插件起一个真实的旺财窗口（独立的 home、指向被测插件构建的 `init.ts`、已经装好的 Core），
-面板的 DOM 和插件自己的约定留在插件仓库里。
+该包用于测试插件：使用独立的用户主目录（home）、列出被测插件构建目录的 `init.ts` 与预装好的 Core（业务内核）
+启动一个真实的旺财窗口；面板 DOM（文档对象模型）与插件自身的约定留在插件仓库中。
 
 ## 前提
 
-跑测试的仓库旁边要有两个已构建的 checkout，默认从 `process.cwd()` 解析：
+运行测试的仓库旁需要两个已构建的 checkout（检出目录），默认从 `process.cwd()` 解析：
 
-- `../WangCai`：App（`desktop/dist`、`desktop/node/bin/node`、`wangcaicli/dist/debug/wangcai`）
+- `../WangCai`：App（桌面应用；`desktop/dist`、`desktop/node/bin/node`、`wangcaicli/dist/debug/wangcai`）
 - `../WangCai-Core`：Core（`dist/main.cjs`）
 
-`WANGCAI_CHECKOUT` 与 `WANGCAI_CORE_SOURCE` 换成别的 checkout，比如某个 worktree。
+`WANGCAI_CHECKOUT` 与 `WANGCAI_CORE_SOURCE` 可指向其他 checkout，例如某个 worktree（工作树）。
 
-被测插件要先有自己的 `main.cjs`：条目只写 `id` 时到旁边的 `../WangCai-<id>` 取它，缺了构建就抛错；写了 `directory`（如示例）时直接读那个目录，有没有构建好由调用方负责。
+被测插件需要先构建出 `main.cjs`。`init.ts` 条目只写 `id` 时，该包从相邻的 `../WangCai-<id>` 读取，缺少构建时抛出错误；
+条目写了 `directory`（如示例）时，该包直接读取该目录，是否已构建由调用方负责。
 
-`harness.cjs` 直接 `require('playwright-core')`，它是本包唯一的运行时依赖（peerDependency）：从 registry 装会自动带上。
+`harness.cjs` 直接 `require('playwright-core')`；`playwright-core` 是本包唯一的运行时依赖（peerDependency，对等依赖），
+从 npm registry（注册表）安装时会自动安装。
 
 ## 用法
 
@@ -27,24 +29,28 @@ test('the Git tab follows the terminal', { timeout: 180000 }, () => withWindow('
   workspaces: ['terminal-agent'],
   tabs: ['files', { id: 'git', directory: __dirname + '/..' }],
 }, async ({ page, errors }) => {
-  // …在侧栏里开 Git 视图，驱动面板…
+  // …在右侧边栏打开 Git 视图，驱动面板…
   assert.deepEqual(errors, []);
 }));
 ```
 
-body 收到 `{ home, env, page, errors }`：这一例的临时 home 与它的环境变量、窗口页面，以及页面自己报的错（`pageerror` 与 `console.error`，插件抛错就会让它非空）。
+回调 `body` 收到 `{ home, env, page, errors }`：本次用例的临时 home 及其环境变量、窗口页面，以及页面报告的错误
+（`pageerror` 与 `console.error`；插件抛错时该数组非空）。
 
-`node --test` 每个文件一个进程、文件内的用例依次跑，所以并发度就是文件数，跑的是机器默认的并发；每个用例自己起窗口。用例之间只有一件事是全局的：系统剪贴板。
+`node --test` 为每个文件启动一个进程，文件内用例依次执行，文件之间按机器默认并发数执行；每个用例自行启动窗口。
+用例之间共享系统剪贴板；同一进程内的用例还共享 `configure` 设置的默认时限。每个用例使用独立的 home 与窗口。
 
-机器慢或并发高时，窗口启动和渲染会拖长，默认时限可能不够：用 `configure({ timeout, actionTimeout })` 把预算调大一次，对本进程所有用例生效。
+机器较慢或并发较高时，窗口启动与渲染耗时增加，默认时限可能不足：测试代码可调用
+`configure({ timeout, actionTimeout })` 调大时限，该配置对本进程所有用例生效。
 
-一次运行跑完、或按 Ctrl-C 结束，都不会留下它起的 Electron 与 agent 进程。
+一次运行结束或按 Ctrl-C 终止后，该包启动的 Electron 进程与 `wangcai` 节点（agent）进程不会残留。
 
-### 自己看
+### 手动试用
 
-手动试用另写一个脚本、用 `node` 跑，什么都不判定，最后用 `holdOpen()`。
+手动试用的脚本通过 `node` 运行，不做断言，并在结尾调用 `holdOpen()`。
 
-`holdOpen()` 不返回，所以别把这个脚本放进 `test/*.test.cjs`：那个文件会一直不结束。
+`holdOpen()` 返回的 Promise（异步结果对象）永不兑现，因此 `await holdOpen()` 不会返回，该脚本不能放进 `test/*.test.cjs`，
+否则该文件会一直不结束。
 
 ```js
 const { holdOpen, withHome } = require('@lengmoxxl/wangcai-testkit');
@@ -56,17 +62,22 @@ withHome('wangcai-play', {
   const { page } = await open();
   console.log(`${await page.title()} is up on ${home}; Ctrl-C ends it`);
   await holdOpen();
-}, true);   // 窗口到前台
+}, true);   // 窗口置于前台
 ```
 
 ## 导出
 
+模块导出以下成员：
+
 | 成员 | 作用 |
 | --- | --- |
-| `wangcaiApp()` | 被测 App 的 checkout 路径（`WANGCAI_CHECKOUT` 可换），用来取 `wangcaicli/dist/debug/wangcai` 这类二进制 |
-| `configure({ timeout, actionTimeout })` | 改本进程等待的默认预算：`timeout` 是 `until` 的默认时限（60000），`actionTimeout` 是窗口上一步 Playwright 操作的默认时限（15000）。机器慢或并发高时调大一次即可，单个 `until` 仍可自带 `timeout` |
-| `until(holds, { act, timeout = 60000, interval = 250 })` | 等到条件成立：给了 `act` 就每轮做一次再等，按时间给预算，判定用结束等待时那次读数 |
-| `serveRenderer(env)` | 让之后开在这个 env 上的窗口从 checkout 的 renderer dev server 加载（看 App 自己的界面代码，而不是构建产物）；返回停掉它的函数 |
-| `withHome(prefix, lists, body, focused = false)` | 一次运行：临时 home、Core、按 `lists` 写的插件表、收尾；`focused` 为 `true` 时窗口到前台；body 拿到 `{ home, env, open }`，`open()` 返回 `{ desktop, page, close }`，可反复调用来重开窗口。测试进程的 `HOME` 不变；要在测试进程里连这个 home 的 agent（如 `openMachine`），自己传 `env: { HOME: home }` |
-| `withWindow(prefix, lists, body)` | 一个用例的单个窗口：临时 home、Core、按 `lists` 写的插件表、收尾；body 拿到 `{ home, env, page, errors }` |
-| `holdOpen()` | 把脚本停在那里，直到 Ctrl-C 结束这次运行 |
+| `wangcaiApp()` | 被测 App 的 checkout 路径（可通过 `WANGCAI_CHECKOUT` 更换），用于获取 `wangcaicli/dist/debug/wangcai` 这类二进制 |
+| `configure({ timeout, actionTimeout })` | 修改本进程等待的默认时限：`timeout` 是 `until` 的默认时限（默认 60000 毫秒），`actionTimeout` 是窗口上单步 Playwright 操作的默认时限（默认 15000 毫秒）；单个 `until` 仍可自带 `timeout` |
+| `until(holds, { act, timeout = 60000, interval = 250 })` | 等待条件成立：提供 `act` 时每轮先执行一次再等待；`timeout` 与 `interval` 以毫秒计，按给定的 `timeout` 截止，以最后一次 `holds` 的返回值为判定结果（超时未成立时断言失败） |
+| `serveRenderer(env)` | 异步启动 checkout 的渲染进程（renderer）开发服务器，让之后在该 env 上打开的窗口从该服务器加载，用于查看 App 自身的界面代码而非构建产物；`await` 后返回停止该服务器的函数 |
+| `withHome(prefix, lists, body, focused = false)` | 执行一次运行，准备临时 home、Core、按 `lists` 写入的插件表并负责收尾；`focused` 为 `true` 时将窗口置于前台；回调 `body` 收到 `{ home, env, open }`，`open()` 可反复调用以重开窗口 |
+| `withWindow(prefix, lists, body)` | 为一个用例创建单个窗口，同时准备临时 home、Core 和按 `lists` 写入的插件表，并负责收尾；回调 `body` 收到 `{ home, env, page, errors }` |
+| `holdOpen()` | 保持脚本运行，直到按 Ctrl-C 结束本次运行 |
+
+`withHome` 的 `open()` 返回 `{ desktop, page, close }`。测试进程的 `HOME` 不变；测试进程连接该 home 的
+`wangcai` 节点（例如使用 `openMachine`）时，调用方需传入 `env: { HOME: home }`。
