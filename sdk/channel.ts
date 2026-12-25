@@ -55,9 +55,8 @@ export interface MainContext {
   request<T = unknown>(pluginId: string, method: string, params?: unknown): Promise<T>;
   log: Log;
   notify: Notify;
-  // A machine is what the plugin knows of it: `host` names an SSH one, nothing means the app's own, and
-  // `env` is the environment its node starts with. Which way one is reached, and the connection kept for it
-  // belongs to the app.
+  // Core shares connections by host (SSH when set, local otherwise) and applies `env` to new terminals
+  // and subprocesses on that connection.
   connect(machine: Pick<Machine, 'host' | 'env'>, signal?: AbortSignal): Promise<MachineConnection>;
   host: {
     dataDirectory: string;
