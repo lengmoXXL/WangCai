@@ -113,7 +113,7 @@ bindKeys(panel, [
 | --- | --- |
 | `workspaces()` | 返回 `WorkspaceRow[]`，按显示顺序；宿主分组后，组内仍保持此顺序 |
 | `workspace-menu()` | 返回 `WorkspaceMenuItem[]` |
-| `workspace-create({ key })` | 返回 `{ id }` |
+| `workspace-create({ key, after? })` | 返回 `{ id }`；`after` 是工作区 id，新工作区排在它后面；它属于分组时，新工作区也加入同一分组 |
 | `workspace-select({ id })` | 选中工作区 |
 | `workspace-close({ id })` | 关闭工作区 |
 | `workspace-rename({ id, name })` | 名字为空时，provider 使用其跟随的名称 |
