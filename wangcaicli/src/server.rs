@@ -1,4 +1,5 @@
 use crate::ServerInfo;
+use crate::git;
 use crate::lock;
 use crate::process::{Event, Process};
 use crate::protocol::{DEFAULT_COLS, DEFAULT_ROWS, MAX_COLS, MAX_ROWS, MIN_COLS, MIN_ROWS, packet};
@@ -37,6 +38,14 @@ fn snapshot_packet(id: &str, snapshot: terminal::Snapshot) -> Message {
     )
 }
 
+async fn answer(out: &mpsc::Sender<Message>, id: Value, result: Result<Value>) {
+    let reply = match result {
+        Ok(value) => json!({"id":id,"result":value}),
+        Err(error) => json!({"id":id,"error":error.to_string()}),
+    };
+    let _ = out.send(Message::text(reply.to_string())).await;
+}
+
 /// A process the node holds, and the connection that started or last attached it: only that connection's
 /// end takes it away.
 struct Held {
@@ -55,6 +64,7 @@ struct Node {
     serial: AtomicU64,
     changed: broadcast::Sender<()>,
     git: Arc<Semaphore>,
+    git_cache: Arc<Mutex<git::Cache>>,
     stop: Notify,
 }
 
@@ -166,28 +176,29 @@ async fn connection(stream: TcpStream, node: Arc<Node>) -> Result<()> {
                 let id = request["session_id"].as_str().unwrap_or("");
                 let result: Result<Value> = async {
                     match op {
-                        // The requests that need no session: exec answers from the task that runs it, since
-                        // that is where its end is known; the rest read or watch the machine here.
-                        "exec" | "git_status" => {
-                            let op = op.to_owned();
+                        // The requests that need no session answer from the task that runs them, since
+                        // that is where their end is known; the rest read or watch the machine here.
+                        "exec" => {
+                            let request = request.clone();
+                            let out = out.clone();
+                            commands.spawn(async move {
+                                let id = request["id"].clone();
+                                answer(&out, id, crate::subprocess::exec(request).await).await;
+                            });
+                            Ok(Value::Null)
+                        }
+                        "git_status" => {
                             let request = request.clone();
                             let out = out.clone();
                             let git = node.git.clone();
+                            let cache = node.git_cache.clone();
                             commands.spawn(async move {
                                 let id = request["id"].clone();
-                                let result = if op == "exec" {
-                                    crate::subprocess::exec(request).await
-                                } else {
-                                    match git.try_acquire_owned() {
-                                        Ok(permit) => crate::git::status(&request, permit).await,
-                                        Err(_) => Err(anyhow::anyhow!("Previous git status is still running")),
-                                    }
+                                let result = match git.try_acquire_owned() {
+                                    Ok(permit) => crate::git::status(&request, permit, cache).await,
+                                    Err(_) => Err(anyhow::anyhow!("Previous git status is still running")),
                                 };
-                                let reply = match result {
-                                    Ok(value) => json!({"id":id,"result":value}),
-                                    Err(error) => json!({"id":id,"error":error.to_string()}),
-                                };
-                                let _ = out.send(Message::text(reply.to_string())).await;
+                                answer(&out, id, result).await;
                             });
                             Ok(Value::Null)
                         }
@@ -425,6 +436,7 @@ pub async fn run(
         serial: AtomicU64::new(0),
         changed,
         git: Arc::new(Semaphore::new(1)),
+        git_cache: Arc::new(Mutex::new(git::Cache::default())),
         stop: Notify::new(),
     });
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
