@@ -32,7 +32,7 @@ const NOBODY: u64 = u64::MAX;
 
 fn snapshot_packet(id: &str, snapshot: terminal::Snapshot) -> Message {
     packet(
-        json!({"event":"snapshot","session_id":id,"seq":snapshot.seq,"rows":snapshot.rows,"cols":snapshot.cols}),
+        json!({"event":"snapshot","session_id":id,"seq":snapshot.seq,"rows":snapshot.rows,"cols":snapshot.cols,"program_status":snapshot.program_status}),
         &snapshot.data,
     )
 }

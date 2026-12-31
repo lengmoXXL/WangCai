@@ -1,4 +1,5 @@
 use crate::lock;
+use crate::program_status::{ProgramStatus, Record as ProgramStatusRecord};
 use crate::protocol::Summary;
 use crate::resume::{self, Pane, Record, Store};
 use anyhow::{Context, Result, bail};
@@ -28,6 +29,7 @@ pub struct Snapshot {
     pub rows: u16,
     pub cols: u16,
     pub data: Vec<u8>,
+    pub program_status: Option<Vec<ProgramStatusRecord>>,
 }
 
 pub struct Terminal {
@@ -39,6 +41,7 @@ pub struct Terminal {
     // The terminal's input belongs to its writer thread rather than to this struct.
     input: mpsc::Sender<Vec<u8>>,
     parser: vt100::Parser,
+    program_status: ProgramStatus,
     resume: Option<Pane>,
     shutting_down: bool,
     seq: u64,
@@ -127,6 +130,7 @@ impl Terminal {
             rows,
             cols,
             data: bytes,
+            program_status: self.program_status.snapshot(),
         }
     }
 
@@ -407,6 +411,7 @@ fn launch(
         master: pty.master,
         input,
         parser: vt100::Parser::new(rows, cols, 10_000),
+        program_status: ProgramStatus::default(),
         resume,
         shutting_down: false,
         seq: 0,
@@ -426,16 +431,27 @@ fn launch(
                     let Terminal {
                         resume,
                         parser,
+                        program_status,
                         pid,
                         label,
                         shutting_down,
                         ..
                     } = &mut *terminal;
-                    let (drawn, queries) = split_output(&bytes[..n], &mut pending, |report| {
-                        if !*shutting_down && let Some(resume) = resume {
-                            resume.report(report, *pid, parser.screen().size(), label.as_deref());
-                        }
-                    });
+                    let (drawn, queries) = split_output(
+                        &bytes[..n],
+                        &mut pending,
+                        |report| {
+                            if !*shutting_down && let Some(resume) = resume {
+                                resume.report(
+                                    report,
+                                    *pid,
+                                    parser.screen().size(),
+                                    label.as_deref(),
+                                );
+                            }
+                        },
+                        program_status,
+                    );
                     terminal.parser.process(&drawn);
                     terminal.seq += 1;
                     let _ = terminal.output.send(Output {
@@ -489,11 +505,12 @@ struct Pending {
 
 const STRING_TERMINATOR: &[u8] = b"\x1b\\";
 
-/// Draw output in every viewer, route queries to one viewer and keep resume reports in the node.
+/// Draw output in every viewer, route queries to one viewer, and keep resume reports and OSC 7501 records in the node.
 fn split_output(
     chunk: &[u8],
     pending: &mut Pending,
     mut report: impl FnMut(&[u8]),
+    program_status: &mut ProgramStatus,
 ) -> (Vec<u8>, Vec<u8>) {
     let mut bytes = std::mem::take(&mut pending.bytes);
     bytes.extend_from_slice(chunk);
@@ -588,6 +605,9 @@ fn split_output(
                     report(&rest[resume::PREFIX.len()..end]);
                 }
             } else {
+                if let Some(body) = rest[2..end].strip_prefix(b"7501;") {
+                    program_status.apply(body);
+                }
                 let output = if is_color_query(&rest[2..end]) {
                     &mut queries
                 } else {
@@ -632,11 +652,17 @@ fn is_color_query(parameters: &[u8]) -> bool {
 mod tests {
     use super::{Pending, split_output};
     use crate::lock;
+    use crate::program_status::ProgramStatus;
     use std::time::{Duration, Instant};
     use tokio::sync::broadcast;
 
     fn split(chunk: &[u8]) -> (Vec<u8>, Vec<u8>) {
-        split_output(chunk, &mut Pending::default(), |_| {})
+        split_output(
+            chunk,
+            &mut Pending::default(),
+            |_| {},
+            &mut ProgramStatus::default(),
+        )
     }
 
     #[test]
@@ -649,14 +675,38 @@ mod tests {
     #[test]
     fn a_query_split_across_reads_waits_for_the_rest_of_itself() {
         let mut pending = Pending::default();
-        let (drawn, queries) = split_output(b"abc\x1b[", &mut pending, |_| {});
+        let (drawn, queries) = split_output(
+            b"abc\x1b[",
+            &mut pending,
+            |_| {},
+            &mut ProgramStatus::default(),
+        );
         assert_eq!(drawn.as_slice(), b"abc");
         assert_eq!(queries.len(), 0);
         assert_eq!(pending.bytes.as_slice(), b"\x1b[");
-        let (drawn, queries) = split_output(b"c", &mut pending, |_| {});
+        let (drawn, queries) =
+            split_output(b"c", &mut pending, |_| {}, &mut ProgramStatus::default());
         assert_eq!(drawn.len(), 0);
         assert_eq!(queries.as_slice(), b"\x1b[c");
         assert_eq!(pending.bytes.len(), 0);
+    }
+
+    #[test]
+    fn osc7501_records_survive_read_boundaries() {
+        let mut pending = Pending::default();
+        let mut status = ProgramStatus::default();
+        split_output(b"x\x1b]7501;state=work", &mut pending, |_| {}, &mut status);
+        assert_eq!(status.snapshot(), None);
+        split_output(
+            b"ing:id=subagents/one\x07",
+            &mut pending,
+            |_| {},
+            &mut status,
+        );
+        let records = status.snapshot().unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].id.as_deref(), Some("subagents/one"));
+        assert_eq!(records[0].state, "working");
     }
 
     #[test]
@@ -680,11 +730,17 @@ mod tests {
     #[test]
     fn a_color_query_split_across_reads_waits_for_its_terminator() {
         let mut pending = Pending::default();
-        let (drawn, queries) = split_output(b"abc\x1b]11;?", &mut pending, |_| {});
+        let (drawn, queries) = split_output(
+            b"abc\x1b]11;?",
+            &mut pending,
+            |_| {},
+            &mut ProgramStatus::default(),
+        );
         assert_eq!(drawn.as_slice(), b"abc");
         assert_eq!(queries.len(), 0);
         assert_eq!(pending.bytes.as_slice(), b"\x1b]11;?");
-        let (drawn, queries) = split_output(b"\x07", &mut pending, |_| {});
+        let (drawn, queries) =
+            split_output(b"\x07", &mut pending, |_| {}, &mut ProgramStatus::default());
         assert_eq!(drawn.len(), 0);
         assert_eq!(queries.as_slice(), b"\x1b]11;?\x07");
         assert_eq!(pending.bytes.len(), 0);
@@ -696,16 +752,33 @@ mod tests {
         let mut reports = Vec::new();
         let mut report = |body: &[u8]| reports.push(body.to_vec());
         assert_eq!(
-            split_output(b"before\x1b]75", &mut pending, &mut report).0,
+            split_output(
+                b"before\x1b]75",
+                &mut pending,
+                &mut report,
+                &mut ProgramStatus::default()
+            )
+            .0,
             b"before"
         );
         assert!(
-            split_output(b"77;first\x1b", &mut pending, &mut report)
-                .0
-                .is_empty()
+            split_output(
+                b"77;first\x1b",
+                &mut pending,
+                &mut report,
+                &mut ProgramStatus::default()
+            )
+            .0
+            .is_empty()
         );
         assert_eq!(
-            split_output(b"\\\x1b]7577;second\x07after", &mut pending, report).0,
+            split_output(
+                b"\\\x1b]7577;second\x07after",
+                &mut pending,
+                report,
+                &mut ProgramStatus::default(),
+            )
+            .0,
             b"\x1b\\\x1b\\after"
         );
         assert_eq!(reports, [b"first".to_vec(), b"second".to_vec()]);
@@ -720,13 +793,22 @@ mod tests {
         ] {
             let mut pending = Pending::default();
             let mut count = 0;
-            let (mut drawn, queries) = split_output(prefix, &mut pending, |_| count += 1);
+            let (mut drawn, queries) = split_output(
+                prefix,
+                &mut pending,
+                |_| count += 1,
+                &mut ProgramStatus::default(),
+            );
             assert!(queries.is_empty());
-            let (next, queries) =
-                split_output(b"\x1b]7577;report\x07visible", &mut pending, |body| {
+            let (next, queries) = split_output(
+                b"\x1b]7577;report\x07visible",
+                &mut pending,
+                |body| {
                     assert_eq!(body, b"report");
                     count += 1;
-                });
+                },
+                &mut ProgramStatus::default(),
+            );
             drawn.extend(next);
             let mut expected = drawn_prefix.to_vec();
             expected.extend_from_slice(super::STRING_TERMINATOR);
@@ -747,8 +829,18 @@ mod tests {
         ] {
             let mut pending = Pending::default();
             let mut viewer = vt100::Parser::new(2, 12, 0);
-            viewer.process(&split_output(prefix, &mut pending, |_| {}).0);
-            viewer.process(&split_output(b"\x1b]7577;report\x07mvisible", &mut pending, |_| {}).0);
+            viewer.process(
+                &split_output(prefix, &mut pending, |_| {}, &mut ProgramStatus::default()).0,
+            );
+            viewer.process(
+                &split_output(
+                    b"\x1b]7577;report\x07mvisible",
+                    &mut pending,
+                    |_| {},
+                    &mut ProgramStatus::default(),
+                )
+                .0,
+            );
             assert_eq!(viewer.screen().contents(), "mvisible");
         }
     }
@@ -760,19 +852,35 @@ mod tests {
         oversized.resize(super::resume::MAX_SEQUENCE * 2, b'x');
         let mut report = |_: &[u8]| panic!("oversized resume report dispatched");
         assert!(
-            split_output(&oversized, &mut pending, &mut report)
-                .0
-                .is_empty()
+            split_output(
+                &oversized,
+                &mut pending,
+                &mut report,
+                &mut ProgramStatus::default()
+            )
+            .0
+            .is_empty()
         );
         assert!(pending.bytes.is_empty());
         assert!(
-            split_output(b"trailing\x1b", &mut pending, &mut report)
-                .0
-                .is_empty()
+            split_output(
+                b"trailing\x1b",
+                &mut pending,
+                &mut report,
+                &mut ProgramStatus::default()
+            )
+            .0
+            .is_empty()
         );
         assert_eq!(pending.bytes, b"\x1b");
         assert_eq!(
-            split_output(b"\\visible", &mut pending, report).0,
+            split_output(
+                b"\\visible",
+                &mut pending,
+                report,
+                &mut ProgramStatus::default(),
+            )
+            .0,
             b"\x1b\\visible"
         );
     }

@@ -41,7 +41,8 @@ export interface MachineState {
   generation: number;
 }
 export interface Output { data: Uint8Array; seq: number }
-export interface Snapshot extends Output, Size {}
+export interface ProgramStatusRecord { id?: string; state: string }
+export interface Snapshot extends Output, Size { program_status?: ProgramStatusRecord[] | null }
 export type TerminalEvent = ({ event: 'snapshot' } & Snapshot | { event: 'output' } & Output) & { session_id: string };
 export interface ProcessInfo { id: string; pid: number; exit_code: number | null }
 /** `stream` names the pipe the bytes came from. */

@@ -183,7 +183,8 @@ SSH 连接中为本地转发端口）、`onState(callback)`、`retain()`（连�
 `Pty`：`id`、`onSnapshot(callback)`、`onData(callback)`、`write(data)`、`resize(size)`、
 `detach()`（停止挂载，不关闭 shell）。
 
-`Output = { data: Uint8Array; seq: number }`，`Snapshot` 额外有 `rows, cols`。
+`Output = { data: Uint8Array; seq: number }`，`Snapshot` 额外有 `rows, cols`,
+以及可选的 `program_status`：node 维护的当前 OSC 7501 记录 `{ id?, state }[]`（从未收到过为 `null`，清空后为 `[]`）。
 
 字节包含终端控制序列，应交由终端模拟器处理；快照不能作为键盘输入重新发送。
 

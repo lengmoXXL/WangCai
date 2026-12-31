@@ -1,6 +1,7 @@
 mod client;
 mod files;
 mod process;
+mod program_status;
 mod protocol;
 mod resume;
 mod server;
