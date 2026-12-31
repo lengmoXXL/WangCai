@@ -9,6 +9,7 @@ base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
 fs2 = "0.4"
 futures-util = "0.3"
+gix = { version = "0.91", default-features = false, features = ["sha1", "sha256", "status", "revision"] }
 libc = "0.2"
 nix = { version = "0.28", features = ["dir"] }
 notify = "8.2"

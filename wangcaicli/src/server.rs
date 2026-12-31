@@ -18,7 +18,7 @@ use std::{
 };
 use tokio::{
     net::{TcpListener, TcpStream},
-    sync::{Mutex as AsyncMutex, Notify, broadcast, mpsc},
+    sync::{Mutex as AsyncMutex, Notify, Semaphore, broadcast, mpsc},
     task::JoinHandle,
 };
 use tokio_tungstenite::{accept_async, tungstenite::Message};
@@ -54,6 +54,7 @@ struct Node {
     // Names one client socket.
     serial: AtomicU64,
     changed: broadcast::Sender<()>,
+    git: Arc<Semaphore>,
     stop: Notify,
 }
 
@@ -167,12 +168,22 @@ async fn connection(stream: TcpStream, node: Arc<Node>) -> Result<()> {
                     match op {
                         // The requests that need no session: exec answers from the task that runs it, since
                         // that is where its end is known; the rest read or watch the machine here.
-                        "exec" => {
+                        "exec" | "git_status" => {
+                            let op = op.to_owned();
                             let request = request.clone();
                             let out = out.clone();
+                            let git = node.git.clone();
                             commands.spawn(async move {
                                 let id = request["id"].clone();
-                                let reply = match crate::subprocess::exec(request).await {
+                                let result = if op == "exec" {
+                                    crate::subprocess::exec(request).await
+                                } else {
+                                    match git.try_acquire_owned() {
+                                        Ok(permit) => crate::git::status(&request, permit).await,
+                                        Err(_) => Err(anyhow::anyhow!("Previous git status is still running")),
+                                    }
+                                };
+                                let reply = match result {
                                     Ok(value) => json!({"id":id,"result":value}),
                                     Err(error) => json!({"id":id,"error":error.to_string()}),
                                 };
@@ -347,8 +358,8 @@ async fn connection(stream: TcpStream, node: Arc<Node>) -> Result<()> {
                     }
                 }.await;
                 let should_stop = op == "stop" && result.is_ok();
-                // exec answers from its own task, so nothing is due here.
-                if op != "exec" {
+                // `exec` and `git_status` answer from their own tasks, so nothing is due here.
+                if op != "exec" && op != "git_status" {
                     let reply = match result {
                         Ok(value) => json!({"id":request["id"],"result":value}),
                         Err(error) => json!({"id":request["id"],"error":error.to_string()}),
@@ -413,6 +424,7 @@ pub async fn run(
         primaries: Mutex::new(HashMap::new()),
         serial: AtomicU64::new(0),
         changed,
+        git: Arc::new(Semaphore::new(1)),
         stop: Notify::new(),
     });
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;

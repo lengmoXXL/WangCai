@@ -1,5 +1,6 @@
 mod client;
 mod files;
+mod git;
 mod process;
 mod program_status;
 mod protocol;
