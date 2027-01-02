@@ -38,7 +38,8 @@ test('the Git tab follows the terminal', { timeout: 180000 }, () => withWindow('
 （`pageerror` 与 `console.error`；插件抛错时该数组非空）。
 
 `node --test` 为每个文件启动一个进程，文件内用例依次执行，文件之间按机器默认并发数执行；每个用例自行启动窗口。
-用例之间共享系统剪贴板；同一进程内的用例还共享 `configure` 设置的默认时限。每个用例使用独立的 home 与窗口。
+同一进程内也可以用 `describe(..., { concurrency })` 并行运行用例：每个用例使用独立的 home、Electron 用户数据目录与窗口。
+用例之间共享系统剪贴板；同一进程内的用例还共享 `configure` 设置的默认时限。
 
 机器较慢或并发较高时，窗口启动与渲染耗时增加，默认时限可能不足：测试代码可调用
 `configure({ timeout, actionTimeout })` 调大时限，该配置对本进程所有用例生效。
@@ -80,4 +81,5 @@ withHome('wangcai-play', {
 | `holdOpen()` | 保持脚本运行，直到按 Ctrl-C 结束本次运行 |
 
 `withHome` 的 `open()` 返回 `{ desktop, page, close }`。测试进程的 `HOME` 不变；测试进程连接该 home 的
-`wangcai` 节点（例如使用 `openMachine`）时，调用方需传入 `env: { HOME: home }`。
+`wangcai` 节点（例如使用 `openMachine`）时，调用方需传入 `env: { HOME: home, WANGCAI_HOME: home }`。用例环境里的
+`WANGCAI_HOME` 指向该 home，Electron 的用户数据目录固定在 `<home>/electron`。

@@ -1,6 +1,6 @@
 const assert = require('node:assert/strict');
 const { execFileSync } = require('node:child_process');
-const { cpSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } = require('node:fs');
+const { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const { join, resolve } = require('node:path');
 const { pathToFileURL } = require('node:url');
@@ -25,9 +25,12 @@ const wangcaiApp = () => {
   return root;
 };
 
-/** A case gets its own home and none of the variables a dev run exports. */
+/**
+ * A case gets its own home and none of the variables a dev run exports; WANGCAI_HOME also keeps Electron's user
+ * data and single-instance lock inside that home so parallel launches do not contend for them.
+ */
 const testEnv = (home) => {
-  const env = { ...process.env, HOME: home, WANGCAI_HOME: '', SHELL: '/bin/bash', ELECTRON_RENDERER_URL: '' };
+  const env = { ...process.env, HOME: home, WANGCAI_HOME: home, SHELL: '/bin/bash', ELECTRON_RENDERER_URL: '' };
   delete env.ELECTRON_RUN_AS_NODE;
   // The agent Core would download is this checkout's, so no case needs a network for one.
   env.WANGCAI_AGENT_SOURCE = join(wangcaiApp(), AGENT);
@@ -48,6 +51,10 @@ const installCore = (home) => {
   cpSync(join(source, 'dist'), join(core, 'dist'), { recursive: true });
   // What a Core reads of its own sources: the snapshot an agent is set up from.
   for (const entry of ['main', 'ui']) cpSync(join(source, entry), join(core, entry), { recursive: true });
+  // The app opens its install window before Core when this stamp is missing, racing the app's first window.
+  const app = wangcaiApp();
+  const version = JSON.parse(readFileSync(join(app, 'desktop/package.json'), 'utf8')).version;
+  writeFileSync(join(storage, 'app-version'), version);
 };
 
 /**
@@ -74,6 +81,7 @@ const running = new Set();
 
 const launchApp = async (home, env, focused) => {
   const app = wangcaiApp();
+  mkdirSync(join(home, 'electron'), { recursive: true });
   const desktop = await electron.launch({
     executablePath: require(join(app, 'node_modules/electron')),
     args: [join(app, 'desktop'), ...(focused ? [] : ['--unfocused']), `--user-data-dir=${join(home, 'electron')}`],
@@ -109,7 +117,15 @@ for (const signal of ['SIGINT', 'SIGTERM']) {
  * moment and then leaves the window to the teardown that stops it by hand.
  */
 const closeWindow = async (desktop) => {
-  await Promise.race([desktop.close().catch(() => {}), new Promise((resolve) => setTimeout(resolve, 10000))]);
+  let timer;
+  try {
+    await Promise.race([
+      desktop.close().catch(() => {}),
+      new Promise((resolve) => { timer = setTimeout(resolve, 10000); }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
 };
 
 /**
