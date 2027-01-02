@@ -1,6 +1,6 @@
 {
   "name": "@lengmoxxl/wangcai-testkit",
-  "version": "0.1.13",
+  "version": "0.1.15",
   "description": "Launch the WangCai app around a plugin under test: a home of its own, init.ts, a prepared Core, and Playwright",
   "license": "MIT",
   "repository": {
@@ -22,7 +22,8 @@
     "playwright-core": "^1.63.0"
   },
   "files": [
-    "harness.cjs"
+    "harness.cjs",
+    "shared.cjs"
   ],
   "publishConfig": {
     "access": "public"

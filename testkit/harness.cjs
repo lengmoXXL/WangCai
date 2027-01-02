@@ -10,6 +10,12 @@ const { _electron: electron } = require('playwright-core');
 // still name its own. `timeout` budgets an `until`, `actionTimeout` budgets one Playwright step on a window.
 const waits = { timeout: 60000, actionTimeout: 15000 };
 const configure = (opts = {}) => { Object.assign(waits, opts); };
+// Test runs can bound or widen waits through the environment without editing every case; these take precedence over configure defaults.
+const envNumber = (name) => {
+  const value = Number(process.env[name]);
+  return Number.isFinite(value) && value > 0 ? value : undefined;
+};
+const actionTimeout = () => envNumber('WANGCAI_TEST_ACTION_TIMEOUT') ?? waits.actionTimeout;
 
 // Where the app keeps the agent it would download, relative to its own checkout.
 const AGENT = 'wangcaicli/dist/debug/wangcai';
@@ -84,12 +90,18 @@ const launchApp = async (home, env, focused) => {
   mkdirSync(join(home, 'electron'), { recursive: true });
   const desktop = await electron.launch({
     executablePath: require(join(app, 'node_modules/electron')),
-    args: [join(app, 'desktop'), ...(focused ? [] : ['--unfocused']), `--user-data-dir=${join(home, 'electron')}`],
+    // Electron throttles timers and rendering in unfocused or occluded windows, which turns a case's short waits into
+    // full seconds once several windows share the machine; the test windows are driven in the background, so stay live.
+    args: [
+      join(app, 'desktop'), ...(focused ? [] : ['--unfocused']),
+      '--disable-background-timer-throttling', '--disable-renderer-backgrounding', '--disable-backgrounding-occluded-windows',
+      `--user-data-dir=${join(home, 'electron')}`,
+    ],
     cwd: app,
     env,
   });
   // A step is given a short default so a stuck run does not hold the window on screen; configure raises it for a loaded machine.
-  desktop.context().setDefaultTimeout(waits.actionTimeout);
+  desktop.context().setDefaultTimeout(actionTimeout());
   running.add(home);
   return desktop;
 };
@@ -132,8 +144,10 @@ const closeWindow = async (desktop) => {
  * A wait is given time rather than attempts, since a loaded machine makes one attempt cost seconds. The answer that
  * ends the wait is the one it is judged by: asking again would read a state that moved on since.
  */
-const until = async (holds, { act, timeout = waits.timeout, interval = 250 } = {}) => {
-  const deadline = Date.now() + timeout;
+const until = async (holds, { act, timeout = envNumber('WANGCAI_TEST_UNTIL_TIMEOUT') ?? waits.timeout, interval = 50, unbounded = false } = {}) => {
+  const max = envNumber('WANGCAI_TEST_MAX_WAIT');
+  const budget = max !== undefined && !unbounded ? Math.min(timeout, max) : timeout;
+  const deadline = Date.now() + budget;
   let held = false;
   while (!(held = await holds()) && Date.now() < deadline) {
     if (act) await act();
